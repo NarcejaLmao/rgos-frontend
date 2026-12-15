@@ -2220,6 +2220,7 @@ static void wifi_load_driver(void)
             rc[i] = mod_insmod(names[i]);
         }
     for (int i = 0; i < n; i++) if (rc[i]) glog("wifi: insmod %s failed: %s", names[i], strerror(-rc[i]));
+    rfkill_unblock_wlan();                                    /* any chip: a soft-blocked radio never registers wlan0 */
     /* modules in, but no interface: wake the chip the way Knulli does on resume */
     for (int t = 0; t < 8 && wifi_find_if(); t++) usleep(500000);
     if (wifi_find_if()) {
@@ -2258,10 +2259,30 @@ static void wifi_dump_dir(FILE *o, const char *path)
 }
 
 /* called when no interface appeared: sets status_msg to the failing stage and writes the diagnostics file */
+static int wifi_mod_name(const char *n)                 /* name of a Wi-Fi driver module (any chip) */
+{
+    static const char *const k[] = {"xradio", "8821", "8723", "8822", "8188", "8189", "rtw", "rtl8", "bcmdhd", "brcmfmac", "aic8800", "mt76", "wlan", NULL};
+    for (int i = 0; k[i]; i++) if (strstr(n, k[i])) return 1;
+    return 0;
+}
+static int wifi_mod_present(void)                        /* a Wi-Fi .ko exists in /lib/modules */
+{
+    DIR *d = opendir("/lib/modules"); struct dirent *e; int r = 0;
+    while (d && (e = readdir(d))) { size_t l = strlen(e->d_name); if (l > 3 && !strcmp(e->d_name + l - 3, ".ko") && wifi_mod_name(e->d_name)) { r = 1; break; } }
+    if (d) closedir(d);
+    return r;
+}
+static int wifi_mod_any_loaded(void)
+{
+    FILE *f = fopen("/proc/modules", "r"); char l[256]; int r = 0;
+    while (f && fgets(l, sizeof l, f)) { l[strcspn(l, " ")] = 0; if (wifi_mod_name(l)) { r = 1; break; } }
+    if (f) fclose(f);
+    return r;
+}
 static void wifi_diag(void)
 {
-    int have = !access("/lib/modules/xradio_wlan_tsp.ko", F_OK) || !access("/lib/modules/xradio_wlan.ko", F_OK);
-    int loaded = mod_is_loaded("xradio_wlan_tsp") || mod_is_loaded("xradio_wlan");
+    int have = wifi_mod_present();
+    int loaded = wifi_mod_any_loaded();
     snprintf(status_msg, sizeof status_msg, "%s",
              !have ? "No Wi-Fi driver in this image (rebuild with KMODS_DIR)"
                    : !loaded ? "Wi-Fi driver failed to load (see logs/wifi.log)"
