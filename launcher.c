@@ -27,6 +27,8 @@
 #include <sys/klog.h>
 #include <sys/syscall.h>
 #include <sys/mman.h>
+#include <sys/socket.h>
+#include <sys/un.h>
 #include <sys/mount.h>
 #include <sys/reboot.h>
 #include <sys/wait.h>
@@ -2623,8 +2625,42 @@ static int draw_battery(void)                           /* returns the left edge
 static int wifi_ind_state, wifi_ind_rings;              /* 0 off, 1 on but no connection, 2 connected */
 static long wifi_ind_t = -100000;
 
-static int wifi_signal_rings(void)                      /* 1..3, from /proc/net/wireless; 3 when the driver gives none */
+static int rssi_to_rings(int dbm) { return dbm >= -60 ? 3 : dbm >= -75 ? 2 : 1; }
+
+/* Signal strength (dBm) straight from wpa_supplicant's control socket ("SIGNAL_POLL" -> "RSSI=-55"). This is the
+ * reliable source on cfg80211 drivers (XR829, AIC8800, RTL8821CS), which usually fill /proc/net/wireless with
+ * nothing useful. A datagram request with a short timeout, so it cannot block the UI the way wpa_cli could.
+ * Returns 1 and sets *dbm on success. */
+static int wifi_rssi_from_wpa(int *dbm)
 {
+    int ok = 0, fd = socket(AF_UNIX, SOCK_DGRAM | SOCK_CLOEXEC, 0);
+    if (fd < 0) return 0;
+    struct sockaddr_un me = {.sun_family = AF_UNIX}, srv = {.sun_family = AF_UNIX};
+    snprintf(me.sun_path, sizeof me.sun_path, "/tmp/rgos-wpa-%d", (int)getpid());
+    snprintf(srv.sun_path, sizeof srv.sun_path, "%s/%s", WPA_CTRL, wifi_if);
+    unlink(me.sun_path);
+    if (bind(fd, (struct sockaddr *)&me, sizeof me) == 0 &&
+        connect(fd, (struct sockaddr *)&srv, sizeof srv) == 0 && send(fd, "SIGNAL_POLL", 11, 0) == 11) {
+        struct pollfd pf = {fd, POLLIN, 0};
+        char buf[512];
+        if (poll(&pf, 1, 150) == 1) {
+            ssize_t n = recv(fd, buf, sizeof buf - 1, 0);
+            if (n > 0) {
+                buf[n] = 0;
+                const char *p = strstr(buf, "RSSI=");
+                if (p && sscanf(p + 5, "%d", dbm) == 1 && *dbm < 0 && *dbm > -127) ok = 1;
+            }
+        }
+    }
+    close(fd);
+    unlink(me.sun_path);
+    return ok;
+}
+
+static int wifi_signal_rings(void)                      /* 1..3: wpa_supplicant RSSI, else /proc/net/wireless, else 3 */
+{
+    int dbm;
+    if (wifi_rssi_from_wpa(&dbm)) return rssi_to_rings(dbm);
     char l[256];
     FILE *f = fopen("/proc/net/wireless", "r");
     int rings = 3;
@@ -2635,7 +2671,9 @@ static int wifi_signal_rings(void)                      /* 1..3, from /proc/net/
         if (strncmp(p, wifi_if, n) || p[n] != ':') continue;
         double link = 0, level = 0;
         if (sscanf(p + n + 1, "%*s %lf %lf", &link, &level) != 2) break;
-        if (level < 0 && level > -200) rings = level >= -60 ? 3 : level >= -75 ? 2 : 1;      /* dBm */
+        if (level >= 128 && level <= 255) level -= 256;                                      /* dBm wrapped into an unsigned byte */
+        if (level < 0 && level > -127) rings = rssi_to_rings((int)level);                    /* dBm */
+        else if (link > 70) rings = link >= 67 ? 3 : link >= 34 ? 2 : 1;                     /* quality as a percentage */
         else if (link > 0) rings = link >= 47 ? 3 : link >= 24 ? 2 : 1;                      /* quality out of 70 */
         break;
     }
