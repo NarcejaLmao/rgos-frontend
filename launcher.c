@@ -2543,7 +2543,7 @@ static void clock_fmt(time_t t, char *b, size_t n)
     else snprintf(b, n, "%02d:%02d", tm.tm_hour, tm.tm_min);
 }
 
-/* status bar: the clock at the top left, the battery at the top right */
+/* status bar: the clock at the top left, the Wi-Fi and battery indicators at the top right */
 
 static void draw_clock(void)
 {
@@ -2556,9 +2556,9 @@ static void draw_clock(void)
  * Read from /sys/class/power_supply: the first supply of type Battery that reports a capacity.
  * Nothing is drawn when there is none (e.g. a board without a fuel gauge). The icon turns red
  * at 15 % or less unless the battery is charging, and shows a bolt while charging. */
-static void draw_battery(void)
+static int draw_battery(void)                           /* returns the left edge of the indicator (right edge if none) */
 {
-    if (bat_pct < 0) return;
+    if (bat_pct < 0) return LW - STATUS_X;
     int sc = LH / 240 > 1 ? LH / 240 : 1;
     int bw = 12 * sc, bh = 7 * sc, nub = sc * 2;        /* body size, terminal nub width */
     char c[8];
@@ -2585,6 +2585,83 @@ static void draw_battery(void)
         fill_rect(cx - sc, by + 3 * sc, 2 * sc, sc, bg);
         fill_rect(cx - sc, by + 4 * sc, sc, 2 * sc, bg);
     }
+    return ix - gap - tw;
+}
+
+/* ---- Wi-Fi indicator ----
+ * Drawn to the left of the battery. Nothing while Wi-Fi is off; the dot alone (rings greyed out) while it is on
+ * but not connected; with a connection (carrier + DHCP address) one to three rings lit by signal strength.
+ * Polled every 2 s with cheap sysfs/procfs/ioctl reads only: never call wpa_cli from here, it can block. */
+static int wifi_ind_state, wifi_ind_rings;              /* 0 off, 1 on but no connection, 2 connected */
+static long wifi_ind_t = -100000;
+
+static int wifi_signal_rings(void)                      /* 1..3, from /proc/net/wireless; 3 when the driver gives none */
+{
+    char l[256];
+    FILE *f = fopen("/proc/net/wireless", "r");
+    int rings = 3;
+    size_t n = strlen(wifi_if);
+    while (f && fgets(l, sizeof l, f)) {
+        char *p = l;
+        while (*p == ' ') p++;
+        if (strncmp(p, wifi_if, n) || p[n] != ':') continue;
+        double link = 0, level = 0;
+        if (sscanf(p + n + 1, "%*s %lf %lf", &link, &level) != 2) break;
+        if (level < 0 && level > -200) rings = level >= -60 ? 3 : level >= -75 ? 2 : 1;      /* dBm */
+        else if (link > 0) rings = link >= 47 ? 3 : link >= 24 ? 2 : 1;                      /* quality out of 70 */
+        break;
+    }
+    if (f) fclose(f);
+    return rings;
+}
+
+static void wifi_indicator_poll(void)
+{
+    long t = now_ms();
+    if (t - wifi_ind_t < 2000) return;
+    wifi_ind_t = t;
+    wifi_ind_state = 0;
+    if (!wifi_on || !wifi_if[0]) return;
+    wifi_ind_state = 1;
+    char p[300], v[8] = "";
+    snprintf(p, sizeof p, "%s/%s/carrier", net_dir, wifi_if);
+    FILE *f = fopen(p, "r");
+    if (f) { if (!fgets(v, sizeof v, f)) v[0] = 0; fclose(f); }
+    if (v[0] != '1' || wifi_get_ipv4() != 0) return;
+    wifi_ind_state = 2;
+    wifi_ind_rings = wifi_signal_rings();
+}
+
+static void draw_wifi(int xr)                           /* xr = left edge of the battery indicator */
+{
+    static const char *const ICON[9] = {                /* 3/2/1 = outer/middle/inner ring, 9 = dot */
+        "..333333333..",
+        ".33.......33.",
+        "33..22222..33",
+        "...22...22...",
+        "..2.......2..",
+        "....11111....",
+        "...11...11...",
+        ".............",
+        ".....999.....",
+    };
+    wifi_indicator_poll();
+    if (wifi_ind_state == 0) return;
+    int sc = LH / 240 > 1 ? LH / 240 : 1;
+    int iw = 13 * sc, ih = 9 * sc;
+    int ix = xr - 4 * sc - iw, iy = STATUS_CY - ih / 2;
+    rgb bg = bg_at(STATUS_CY);
+    rgb on = C_DIM, off = mixc(C_DIM, bg, 0.30f);
+    for (int r = 0; r < 9; r++)
+        for (int c = 0; c < 13; ) {
+            char k = ICON[r][c];
+            if (k == '.') { c++; continue; }
+            int c2 = c;
+            while (c2 < 13 && ICON[r][c2] == k) c2++;
+            int lit = k == '9' || (wifi_ind_state == 2 && (k - '0') <= wifi_ind_rings);
+            fill_rect(ix + c * sc, iy + r * sc, (c2 - c) * sc, sc, lit ? on : off);
+            c = c2;
+        }
 }
 
 static void draw_ui(int screen, int sel)
@@ -2599,7 +2676,7 @@ static void draw_ui(int screen, int sel)
     }
     draw_screen(screen, sel);
     GX = 0;
-    if (screen != SC_SPLASH) { draw_clock(); draw_battery(); }
+    if (screen != SC_SPLASH) { draw_clock(); draw_wifi(draw_battery()); }
 }
 
 __attribute__((unused)) static void draw_msg(const char *s)
