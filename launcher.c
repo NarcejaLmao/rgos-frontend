@@ -2202,7 +2202,7 @@ static void wifi_stop(void)
     wifi_ssid[0] = wifi_ip[0] = wifi_wpa_state[0] = 0;
     wifi_cfg_save();
 }
-static void wifi_resume(void)                             /* Wi-Fi was left on: bring it back the first time it is needed */
+static void wifi_resume(void)                             /* Wi-Fi was left on: bring it back at startup (main loop) or when Connectivity opens */
 {
     static int tried;
     if (tried || wifi_on) return;
@@ -4911,6 +4911,7 @@ int main(void)
     int screen = SC_HOME, sel = 0, dirty = 1, raw_dirty = 0;
     int animating = 0, ui_prev = SC_HOME;                 /* animating: something on screen is still moving */
     unsigned long seen = 0, logged = 0;
+    int wifi_boot_done = 0;                               /* saved Wi-Fi state restored once the share is mounted */
 
     for (;;) {
         long t = now_ms();
@@ -4921,6 +4922,7 @@ int main(void)
             if (!tz_loaded && tz_tries < 30 && game_pid <= 0) { tz_tries++; tz_sync(); }
             if (share_mounted && tz_loaded && !mapper_done && !mapper_active && game_pid <= 0 && mapper_input_ready()) input_mapper_start();
             if (!cores_pre_done && share_mounted && game_pid <= 0) { cores_preinstall(); dirty = 1; }
+            if (share_mounted && game_pid <= 0 && !wifi_boot_done) { wifi_boot_done = 1; wifi_resume(); dirty = 1; }   /* saved switch is on: bring Wi-Fi up at startup */
             last_try = t;
         }
 
