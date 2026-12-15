@@ -4422,8 +4422,8 @@ static void ctl_toggle(int i)                          /* Settings > Controller:
              "Not saved (no SHARE partition): this session only");
 }
 
-/* ---- RetroArch payload ----
- * Too big for boot.img, so build.sh stores it raw (4 KiB header "RGOSPAY1" + le64 size, then a newc
+/* ---- RetroArch payload (legacy, images built before the RG OS squashfs/ext4 partition) ----
+ * Too big for boot.img, so build.sh stored it raw (4 KiB header "RGOSPAY1" + le64 size, then a newc
  * cpio) at the start of the DEV_PAYLOAD_PART partition of the SD card ("boot-resource"; "userdata" on the Smart Pro S). The first game start unpacks it
  * into the RAM root file system, which gives /bin/retroarch, the core and libraries in /lib, and /etc/retroarch.cfg.
  * It is read from the whole disk device, because first-boot setup shrinks boot-resource and userdata
@@ -4509,8 +4509,70 @@ static unsigned long pay_hex(const unsigned char *p)
     return strtoul(b, NULL, 16);
 }
 
+/* ---- RG OS partition (squashfs / ext4) ----
+ * Current images keep RetroArch, the C runtime and the preinstalled cores in a read-only partition that stage 1
+ * (init/stage1.c) mounts on /rgos and links into /bin, /lib and /etc. There is nothing to unpack: a game can start at
+ * once, and the preinstall pass only copies the buildbot packages in /rgos/cores-pre to <SHARE>/cores/install/. */
+#define RGOSFS_MARK  "/rgos/.rgosfs"
+#define RGOSFS_CORES "/rgos/cores-pre"
+
+static int rgosfs_cores_copy(void)
+{
+    DIR *d = opendir(RGOSFS_CORES);
+    if (!d) {
+        snprintf(status_msg, sizeof status_msg, "No preinstalled cores in the image");
+        return -1;
+    }
+    struct dirent *e;
+    uint64_t total = 0, done = 0, shown = 0;
+    while ((e = readdir(d))) {                           /* pass 1: total size, for the progress bar */
+        char sp[300];
+        struct stat st;
+        snprintf(sp, sizeof sp, RGOSFS_CORES "/%s", e->d_name);
+        if (e->d_name[0] != '.' && !stat(sp, &st) && S_ISREG(st.st_mode)) total += (uint64_t)st.st_size;
+    }
+    rewinddir(d);
+    if (!total) total = 1;
+    while ((e = readdir(d))) {
+        char sp[300], cp[300];
+        struct stat st;
+        snprintf(sp, sizeof sp, RGOSFS_CORES "/%s", e->d_name);
+        if (e->d_name[0] == '.' || stat(sp, &st) || !S_ISREG(st.st_mode)) continue;
+        snprintf(cp, sizeof cp, "%s/install/%s", cores_dir, e->d_name);
+        int in = open(sp, O_RDONLY | O_CLOEXEC);
+        int out = in < 0 ? -1 : open(cp, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+        if (out < 0) { if (in >= 0) close(in); pay_cores_failed++; continue; }
+        int ok = 1;
+        for (;;) {
+            ssize_t r = read(in, pay_cp, sizeof pay_cp);
+            if (r < 0 && errno == EINTR) continue;
+            if (r <= 0) { ok = r == 0; break; }
+            if (write(out, pay_cp, (size_t)r) != r) { ok = 0; break; }
+            done += (uint64_t)r;
+            if (pay_show && done - shown >= (4ULL << 20)) {          /* progress bar: writing is 0..70 % */
+                shown = done;
+                splash_prog = 0.7f * (float)done / (float)total;
+                draw_ui(SC_SPLASH, 0);
+                present(0);
+            }
+        }
+        close(in);
+        if (close(out)) ok = 0;
+        if (!ok) { unlink(cp); pay_cores_failed++; }
+    }
+    closedir(d);
+    return 0;
+}
+
 static int payload_load(void)
 {
+    if (!access(RGOSFS_MARK, F_OK)) {                    /* squashfs/ext4 partition: already there */
+        if (access("/bin/retroarch", X_OK)) {
+            snprintf(status_msg, sizeof status_msg, "RetroArch missing from the RG OS partition");
+            return -1;
+        }
+        return pay_cores_ok ? rgosfs_cores_copy() : 0;
+    }
     if (!pay_cores_ok && !access("/tmp/payload.ok", F_OK)) return 0;   /* already unpacked (a core preinstall pass re-reads it to stream the cores) */
     char disk[32], dev[48];
     uint64_t off = 0;
