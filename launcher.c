@@ -1887,29 +1887,50 @@ static int run_cmd(const char *const argv[], char *out, size_t cap, int tmo_s)
     return WIFEXITED(st) ? WEXITSTATUS(st) : -1;
 }
 
-static int wifi_find_if(void)                             /* the station interface: wlan0 if present, else the lowest-named wireless one */
+static int wifi_if_is_usb(const char *name)               /* the interface sits on a USB device (an OTG Wi-Fi dongle) */
+{
+    char p[300], t[300];
+    snprintf(p, sizeof p, "%s/%s/device", net_dir, name);
+    ssize_t n = readlink(p, t, sizeof t - 1);
+    if (n <= 0) return 0;
+    t[n] = 0;
+    return strstr(t, "/usb") != NULL;
+}
+
+/* The station interface to use: a USB dongle if one is plugged in (somebody who plugs one in wants it used),
+ * else wlan0, else the lowest-named wireless one. Writes the name to out (cap bytes); 0 = found, -1 = none. */
+static int wifi_pick_if(char *out, size_t cap)
 {
     DIR *d = opendir(net_dir);
     struct dirent *e;
-    wifi_if[0] = 0;
+    char best[24] = "";
+    int best_usb = 0;
     while (d && (e = readdir(d))) {
         char p[300];
-        if (e->d_name[0] == '.' || strlen(e->d_name) >= sizeof wifi_if) continue;
+        if (e->d_name[0] == '.' || strlen(e->d_name) >= sizeof best) continue;
         /* wireless/ only exists when the kernel has CFG80211_WEXT (or the driver is a wext one); every cfg80211
          * driver has phy80211, and some out-of-tree drivers are only recognisable by their name */
         snprintf(p, sizeof p, "%s/%s/wireless", net_dir, e->d_name);
         int ok = !access(p, F_OK);
         if (!ok) { snprintf(p, sizeof p, "%s/%s/phy80211", net_dir, e->d_name); ok = !access(p, F_OK); }
-        if (!ok) ok = !strncmp(e->d_name, "wlan", 4) || !strncmp(e->d_name, "wlp", 3);
+        if (!ok) ok = !strncmp(e->d_name, "wlan", 4) || !strncmp(e->d_name, "wlp", 3) || !strncmp(e->d_name, "wlx", 3);
         if (!ok) continue;
+        int usb = wifi_if_is_usb(e->d_name);
         /* readdir order is arbitrary: the XR829 driver registers wlan0 (station) and wlan1 (second virtual interface,
          * cannot associate) and sysfs may list wlan1 first. Taking "the first one" ran wpa_supplicant on wlan1, which
-         * sat in SCANNING forever. Always prefer wlan0, otherwise the lowest name. */
-        if (!wifi_if[0] || !strcmp(e->d_name, "wlan0") || (strcmp(wifi_if, "wlan0") && strcmp(e->d_name, wifi_if) < 0))
-            snprintf(wifi_if, sizeof wifi_if, "%.20s", e->d_name);
+         * sat in SCANNING forever. Among equals always prefer wlan0, otherwise the lowest name. */
+        int better = !best[0] || usb > best_usb ||
+                     (usb == best_usb && (!strcmp(e->d_name, "wlan0") || (strcmp(best, "wlan0") && strcmp(e->d_name, best) < 0)));
+        if (better) { snprintf(best, sizeof best, "%s", e->d_name); best_usb = usb; }
     }
     if (d) closedir(d);
-    return wifi_if[0] ? 0 : -1;
+    snprintf(out, cap, "%s", best);
+    return best[0] ? 0 : -1;
+}
+
+static int wifi_find_if(void)                             /* sets wifi_if */
+{
+    return wifi_pick_if(wifi_if, sizeof wifi_if);
 }
 
 static int wifi_text_ok(const char *t, size_t min, size_t max)   /* no quote, backslash or control char (it goes into a config file) */
@@ -2622,6 +2643,8 @@ static int draw_battery(void)                           /* returns the left edge
  * Drawn to the left of the battery. Nothing while Wi-Fi is off; the dot alone (rings greyed out) while it is on
  * but not connected; with a connection (carrier + DHCP address) one to three rings lit by signal strength.
  * Polled every 2 s with cheap sysfs/procfs/ioctl reads only: never call wpa_cli from here, it can block. */
+static char wifi_failed_if[24];                          /* interface a hotplug restart already failed on: do not retry it every 2 s */
+static int wifi_hotplug;                                  /* the best interface changed (dongle in/out): the main loop restarts Wi-Fi */
 static int wifi_ind_state, wifi_ind_rings;              /* 0 off, 1 on but no connection, 2 connected */
 static long wifi_ind_t = -100000;
 
@@ -2687,6 +2710,12 @@ static void wifi_indicator_poll(void)
     if (t - wifi_ind_t < 2000) return;
     wifi_ind_t = t;
     wifi_ind_state = 0;
+    {   /* a dongle was plugged in or pulled out: the main loop moves Wi-Fi over to the interface that is best now */
+        char best[24];
+        int have = wifi_pick_if(best, sizeof best) == 0;
+        if (wifi_on) wifi_hotplug = !have || strcmp(best, wifi_if);
+        else wifi_hotplug = wifi_enabled && have && wifi_if_is_usb(best) && strcmp(best, wifi_failed_if);      /* left on, but it could not start: try again */
+    }
     if (!wifi_on || !wifi_if[0]) return;
     wifi_ind_state = 1;
     char p[300], v[8] = "";
@@ -4962,6 +4991,18 @@ int main(void)
             if (!tz_loaded && tz_tries < 30 && game_pid <= 0) { tz_tries++; tz_sync(); }
             if (share_mounted && tz_loaded && !mapper_done && !mapper_active && game_pid <= 0 && mapper_input_ready()) input_mapper_start();
             if (!cores_pre_done && share_mounted && game_pid <= 0) { cores_preinstall(); dirty = 1; }
+            if (wifi_hotplug && share_mounted && game_pid <= 0 && screen != SC_PASS && screen != SC_SPLASH) {
+                wifi_hotplug = 0;
+                int keep = wifi_enabled;
+                glog("wifi: interface changed (USB dongle plugged or removed), restarting Wi-Fi");
+                if (wifi_on) wifi_stop();
+                draw_msg("Wi-Fi adapter changed..."); present(1);
+                if (wifi_start() != 0) {
+                    snprintf(wifi_failed_if, sizeof wifi_failed_if, "%s", wifi_if);
+                    if (keep) { wifi_enabled = 1; wifi_cfg_save(); }          /* keep the switch on for the next plug-in or boot */
+                } else wifi_failed_if[0] = 0;
+                wifi_status(); dirty = 1;
+            }
             if (share_mounted && game_pid <= 0 && !wifi_boot_done) { wifi_boot_done = 1; wifi_resume(); dirty = 1; }   /* saved switch is on: bring Wi-Fi up at startup */
             last_try = t;
         }
