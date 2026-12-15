@@ -165,6 +165,15 @@ static unsigned stick_inv = DEV_STICK_INV;               /* bit 0 LX, 1 LY, 2 RX
 static int clock12;                                      /* Settings > General: 12 hour clock (1) or 24 hour (0) */
 static int flip_x, flip_y;                               /* Settings > Controller: flip X / Y of both sticks (on top of stick_inv) */
 static int theme;                                        /* Settings > Customizability: colour scheme index into THEMES[] (0 = Midnight, the original look) */
+/* Settings > Customizability > Joystick LEDs (Smart Pro): solid colour of the stick LED rings, written as RRGGBB */
+static const struct { const char *name, *hex; } LEDS[] = {
+    {"White", "FFFFFF"}, {"Red", "FF0000"}, {"Orange", "FF8000"}, {"Yellow", "FFFF00"}, {"Green", "00FF00"},
+    {"Cyan", "00FFFF"}, {"Blue", "0000FF"}, {"Purple", "8000FF"}, {"Pink", "FF40A0"}, {"Off", "000000"},
+};
+#define NLEDS ((int)(sizeof LEDS / sizeof LEDS[0]))
+static int led_color;                                    /* index into LEDS[], 0 = White (the default, not stored) */
+static int led_dirty;                                    /* a colour was loaded or changed: the main loop writes it to the LEDs */
+__attribute__((unused)) static const char *led_dir = "/sys/class/led_anim";      /* TrimUI LED animation driver; test hook */
 static int bright;                                       /* Settings > General: screen brightness in percent (10..100), 0 = never set: leave the panel alone */
 #define BRIGHT_STEP 10
 static const char *bl_dir = "/sys/class/backlight";      /* test hook */
@@ -1485,7 +1494,7 @@ out:
     return rc;
 }
 
-/* rgos.cfg holds every saved setting: tz=, zone= (only once a zone was picked), flipx=, flipy=, clock12=, brightness=, theme=, homecols=, homehide=, homeorder= (the last four only when not the default) */
+/* rgos.cfg holds every saved setting: tz=, zone= (only once a zone was picked), flipx=, flipy=, clock12=, brightness=, theme=, ledcolor=, homecols=, homehide=, homeorder= (the last five only when not the default) */
 static int cfg_write(const char *z)                    /* z = zone to store, NULL = none; 0 = stored on SHARE, -1 = not */
 {
     char b[2048];
@@ -1497,6 +1506,7 @@ static int cfg_write(const char *z)                    /* z = zone to store, NUL
     CFG_APPEND("flipx=%d\nflipy=%d\nclock12=%d\n", flip_x, flip_y, clock12);
     if (bright) CFG_APPEND("brightness=%d\n", bright);
     if (theme) CFG_APPEND("theme=%d\n", theme);
+    if (led_color) CFG_APPEND("ledcolor=%d\n", led_color);
     if (home_cols != HOME_COLS_DEF) CFG_APPEND("homecols=%d\n", home_cols);
     if (home_hidden) CFG_APPEND("homehide=%u\n", home_hidden);
     {
@@ -1537,7 +1547,13 @@ __attribute__((unused)) static void tz_load(void)           /* SHARE is mounted:
         else if (!strncmp(line, "flipy=", 6)) flip_y = line[6] == '1';
         else if (!strncmp(line, "clock12=", 8)) clock12 = line[8] == '1';
         else if (!strncmp(line, "theme=", 6)) theme_apply(atoi(line + 6));   /* out of range = the default */
-        else if (!strncmp(line, "homecols=", 9)) {
+        else if (!strncmp(line, "ledcolor=", 9)) {
+            int v = atoi(line + 9);
+            led_color = v > 0 && v < NLEDS ? v : 0;               /* out of range = the default */
+#if !defined(RGOS_EVDEV_PAD)
+            led_dirty = 1;                                        /* the main loop writes it to the LEDs */
+#endif
+        } else if (!strncmp(line, "homecols=", 9)) {
             int v = atoi(line + 9);
             if (v >= HOME_COLS_MIN && v <= HOME_COLS_MAX) home_cols = v;
         } else if (!strncmp(line, "homehide=", 9)) {
@@ -1743,6 +1759,16 @@ static void gen_row(int i, struct row *r)
 static void cust_row(int i, struct row *r)
 {
     if (i == 1) { snprintf(r->label, sizeof r->label, "Home layout"); r->kind = RK_CHEV; return; }
+    if (i == 2) {
+        snprintf(r->label, sizeof r->label, "Joystick LEDs");
+#if defined(RGOS_EVDEV_PAD)
+        snprintf(r->value, sizeof r->value, "Not available");     /* the LED rings are a Smart Pro (UART pad) feature */
+#else
+        snprintf(r->value, sizeof r->value, "%s", LEDS[led_color].name);
+#endif
+        r->kind = RK_PLAIN;
+        return;
+    }
     snprintf(r->label, sizeof r->label, "Color scheme");
     snprintf(r->value, sizeof r->value, "%s", THEMES[theme].name);
     r->kind = RK_PLAIN;
@@ -2367,7 +2393,7 @@ static void core_make_dirs(void)
     mkdir(p, 0777);
 }
 #define NSET 4
-#define NCUST 2
+#define NCUST 3
 #define NHL (NBTN + 2)
 #define NGEN 3
 
@@ -3992,6 +4018,53 @@ static void theme_change(int dir)                      /* Settings > Customizabi
              "Not saved (no SHARE partition): this session only");
 }
 
+static int led_write(const char *name, const char *val)
+{
+    char p[300];
+    snprintf(p, sizeof p, "%s/%s", led_dir, name);
+    int fd = open(p, O_WRONLY);
+    if (fd < 0) return -1;
+    size_t n = strlen(val);
+    ssize_t w = write(fd, val, n);
+    close(fd);
+    return w == (ssize_t)n ? 0 : -1;
+}
+
+/* Put the chosen solid colour on the stick LED rings: 0 = written, -1 = no LED controller here / a write failed.
+ * Uses the TrimUI led_anim interface (effect 4 = static colour, endless). Never retried in a loop: led_dirty is cleared either way. */
+__attribute__((unused)) static int led_apply(void)
+{
+    led_dirty = 0;
+#if defined(RGOS_EVDEV_PAD)
+    return -1;
+#else
+    char hex[16];
+    snprintf(hex, sizeof hex, "%s\n", LEDS[led_color].hex);
+    int rc = 0;
+    rc |= led_write("effect_rgb_hex_lr", hex);
+    rc |= led_write("effect_cycles_lr", "-1\n");
+    rc |= led_write("effect_duration_lr", "1000\n");
+    rc |= led_write("effect_lr", "4\n");
+    rc |= led_write("effect_enable", "1\n");
+    if (rc) glog("led: could not write %s/effect_*_lr (no LED controller, or a different interface)", led_dir);
+    return rc ? -1 : 0;
+#endif
+}
+
+static void led_change(int dir)                        /* Settings > Customizability > Joystick LEDs: next (+1) / previous (-1) colour, apply, store */
+{
+#if defined(RGOS_EVDEV_PAD)
+    (void)dir;
+    return;
+#else
+    tz_sync();
+    led_color = (led_color + dir + NLEDS) % NLEDS;
+    led_dirty = 1;
+    snprintf(status_msg, sizeof status_msg, cfg_write(tz_user ? tz_cur : NULL) == 0 ? "Saved" :
+             "Not saved (no SHARE partition): this session only");
+#endif
+}
+
 static void home_changed(void)                        /* Settings > Customizability > Home layout: apply and store */
 {
     tz_sync();
@@ -4841,6 +4914,7 @@ int main(void)
 
     for (;;) {
         long t = now_ms();
+        if (led_dirty) led_apply();                       /* a saved or just chosen LED colour */
         if (t - last_try >= 2000) {                       /* ports and devices may show up late */
             port_scan();
             ev_scan();
@@ -5141,6 +5215,8 @@ int main(void)
                 else if (cust_sel == 0 && (k == K_A || k == K_RIGHT)) theme_change(1);
                 else if (cust_sel == 0 && k == K_LEFT) theme_change(-1);
                 else if (cust_sel == 1 && k == K_A) { status_msg[0] = 0; screen = SC_HOMELAYOUT; }
+                else if (cust_sel == 2 && (k == K_A || k == K_RIGHT)) led_change(1);
+                else if (cust_sel == 2 && k == K_LEFT) led_change(-1);
                 else if (k == K_B) { status_msg[0] = 0; screen = SC_SETTINGS; }
             } else if (screen == SC_HOMELAYOUT) {
                 if (k == K_UP) hl_sel = (hl_sel + NHL - 1) % NHL;
