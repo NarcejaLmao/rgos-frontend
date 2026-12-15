@@ -2050,6 +2050,43 @@ static int wifi_get_ipv4(void)                           /* DHCP address from th
     return wifi_ip[0] ? 0 : -1;
 }
 
+/* DNS. dhcpcd only writes /etc/resolv.conf through its hook scripts, and the payload carries just the dhcpcd binary,
+ * so the lease arrived (IP, gateway) but nothing ever told the resolver where the DNS servers are: connections by
+ * address worked, every name failed. So the launcher writes /etc/resolv.conf itself, from the servers in the DHCP lease
+ * (dhcpcd -U), followed by public fallbacks in case the router's DNS is missing or broken. Redone when the IP changes. */
+static char wifi_dns_for_ip[40];
+
+static void wifi_dns_ensure(void)
+{
+    if (!wifi_ip[0] || !wifi_if[0] || !strcmp(wifi_dns_for_ip, wifi_ip)) return;
+    char o[2048], servers[8][40];
+    int n = 0;
+    const char *const a[] = {"/bin/dhcpcd", "-4", "-U", wifi_if, NULL};
+    o[0] = 0;
+    if (run_cmd(a, o, sizeof o, 5) == 0) {
+        char *p = strstr(o, "domain_name_servers=");
+        if (p) {
+            p += 20;
+            if (*p == '\'' || *p == '"') p++;
+            while (n < 4 && *p && *p != '\'' && *p != '"' && *p != '\n') {
+                size_t k = strspn(p, "0123456789.");
+                if (k >= 7 && k < sizeof servers[0]) { memcpy(servers[n], p, k); servers[n][k] = 0; n++; }
+                p += k ? k : 1;
+            }
+        }
+    }
+    int lease = n;
+    static const char *const fallback[] = {"1.1.1.1", "8.8.8.8"};
+    for (int i = 0; i < 2 && n < 6; i++) snprintf(servers[n++], sizeof servers[0], "%s", fallback[i]);
+    mkdir("/etc", 0755);
+    FILE *f = fopen("/etc/resolv.conf", "w");
+    if (!f) { glog("wifi: cannot write /etc/resolv.conf: %s", strerror(errno)); return; }
+    for (int i = 0; i < n; i++) fprintf(f, "nameserver %s\n", servers[i]);
+    fclose(f);
+    snprintf(wifi_dns_for_ip, sizeof wifi_dns_for_ip, "%s", wifi_ip);
+    glog("wifi: resolv.conf written (%d from the DHCP lease, %d fallback) for %s", lease, n - lease, wifi_ip);
+}
+
 static int wifi_status(void)                              /* 1 = associated and has a DHCP address */
 {
     char o[1024];
@@ -2058,6 +2095,7 @@ static int wifi_status(void)                              /* 1 = associated and 
     if (run_cmd(a, o, sizeof o, 5) != 0) { wifi_ssid[0] = wifi_ip[0] = 0; wifi_associated = 0; return 0; }
     if (!wifi_parse_status(o)) return 0;
     if (!wifi_ip[0]) wifi_get_ipv4();
+    wifi_dns_ensure();
     return wifi_ip[0] != 0;
 }
 
@@ -2224,6 +2262,7 @@ static void wifi_stop(void)
         run_cmd(wc, NULL, 0, 5);
     }
     wifi_on = 0; wifi_enabled = 0; wifi_associated = 0;
+    wifi_dns_for_ip[0] = 0;
     wifi_ssid[0] = wifi_ip[0] = wifi_wpa_state[0] = 0;
     wifi_cfg_save();
 }
@@ -2776,6 +2815,7 @@ static void wifi_indicator_poll(void)
     if (f) { if (!fgets(v, sizeof v, f)) v[0] = 0; fclose(f); }
     if (v[0] != '1' || wifi_get_ipv4() != 0) return;
     wifi_ind_state = 2;
+    wifi_dns_ensure();
     wifi_ind_rings = wifi_signal_rings();
 }
 
