@@ -2344,6 +2344,54 @@ static void kb_move(int k)
     if (kb_r == 4 && (k == K_LEFT || k == K_RIGHT)) kb_c = k == K_RIGHT ? (kb_c / 2 * 2 + 2) % 10 : (kb_c / 2 * 2 + 8) % 10;   /* action keys span two columns */
 }
 
+static int wifi_rssi_from_wpa(int *dbm);
+static char wifi_test_res[16];                            /* "OK" / "Failed" after a test, "" before */
+
+/* Settings > Connectivity > Test connection: walks the chain (Wi-Fi on, associated, DHCP address, internet by IP,
+ * internet by name) and reports the first stage that fails in the one-line status toast. The tests are curl runs with
+ * short timeouts; the screen shows "Testing..." while they run. Details go to the launcher log. */
+static int wifi_curl_ok(const char *url, long *ms)
+{
+    char o[32];
+    const char *const a[] = {"/bin/curl", "-s", "-o", "/dev/null", "-m", "5", "-w", "%{http_code}", url, NULL};
+    long t0 = now_ms();
+    int rc = run_cmd(a, o, sizeof o, 8);
+    if (ms) *ms = now_ms() - t0;
+    return rc == 0 && o[0] && o[0] != '0';                /* 000 = no HTTP answer at all */
+}
+
+static void wifi_test(void)
+{
+    wifi_test_res[0] = 0;
+    if (!wifi_on) { snprintf(status_msg, sizeof status_msg, "Turn Wi-Fi on first"); return; }
+    wifi_status();
+    if (!wifi_associated) {
+        snprintf(status_msg, sizeof status_msg, "%s", saved_ssid[0] ? "Test failed: not connected to a network" : "Test failed: no network chosen");
+        snprintf(wifi_test_res, sizeof wifi_test_res, "Failed");
+        return;
+    }
+    if (!wifi_ip[0]) {
+        snprintf(status_msg, sizeof status_msg, "Test failed: no IP address (DHCP)");
+        snprintf(wifi_test_res, sizeof wifi_test_res, "Failed");
+        return;
+    }
+    int dbm = 0, have_sig = wifi_rssi_from_wpa(&dbm);
+    long ms_ip = 0, ms_name = 0;
+    int ip_ok = wifi_curl_ok("http://1.1.1.1/", &ms_ip);
+    int name_ok = wifi_curl_ok("http://connectivitycheck.gstatic.com/generate_204", &ms_name);
+    glog("wifi test: if=%s ssid=%s ip=%s rssi=%s%d ip_ok=%d (%ld ms) name_ok=%d (%ld ms)", wifi_if, wifi_ssid, wifi_ip,
+         have_sig ? "" : "n/a ", have_sig ? dbm : 0, ip_ok, ms_ip, name_ok, ms_name);
+    if (ip_ok && name_ok) {
+        if (have_sig) snprintf(status_msg, sizeof status_msg, "Wi-Fi OK: %d dBm, internet %ld ms", dbm, ms_name);
+        else snprintf(status_msg, sizeof status_msg, "Wi-Fi OK: internet %ld ms", ms_name);
+        snprintf(wifi_test_res, sizeof wifi_test_res, "OK");
+    } else {
+        if (ip_ok) snprintf(status_msg, sizeof status_msg, "Test failed: connected, but DNS does not work");
+        else snprintf(status_msg, sizeof status_msg, "Test failed: connected, but no internet");
+        snprintf(wifi_test_res, sizeof wifi_test_res, "Failed");
+    }
+}
+
 static void conn_row(int i, struct row *r)
 {
     if (i == 0) {
@@ -2353,6 +2401,10 @@ static void conn_row(int i, struct row *r)
     } else if (i == 1) {
         snprintf(r->label, sizeof r->label, "Network");
         snprintf(r->value, sizeof r->value, "%.40s", !wifi_on ? "Off" : wifi_ip[0] ? wifi_ssid : saved_ssid[0] ? "Not connected" : "Choose");
+        r->kind = RK_CHEV;
+    } else if (i == 2) {
+        snprintf(r->label, sizeof r->label, "Test connection");
+        snprintf(r->value, sizeof r->value, "%s", wifi_on ? wifi_test_res : "");
         r->kind = RK_CHEV;
     } else {
         snprintf(r->label, sizeof r->label, "Forget network");
@@ -2365,7 +2417,7 @@ static void ap_row(int i, struct row *r)
     snprintf(r->value, sizeof r->value, "%s", wifi_ip[0] && !strcmp(aps[i].ssid, wifi_ssid) ? "Connected" :
              !strcmp(aps[i].ssid, saved_ssid) ? "Saved" : aps[i].secured ? "Secured" : "Open");
 }
-#define NCONN 3
+#define NCONN 4
 
 /* ---- Cores ----
  * The image ships the libretro buildbot cores as .zip packages inside the payload; the first launcher start with SHARE
@@ -5243,6 +5295,9 @@ int main(void)
                     } else if (conn_sel == 1) {
                         if (!wifi_on) snprintf(status_msg, sizeof status_msg, "Turn Wi-Fi on first");
                         else { draw_msg("Scanning..."); present(1); if (wifi_scan() == 0 && ap_n) screen = SC_WIFI; }
+                    } else if (conn_sel == 2) {
+                        if (!wifi_on) snprintf(status_msg, sizeof status_msg, "Turn Wi-Fi on first");
+                        else { draw_msg("Testing connection..."); present(1); wifi_test(); }
                     } else if (saved_ssid[0]) wifi_forget();
                 }
             } else if (screen == SC_WIFI) {
