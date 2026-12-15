@@ -1007,6 +1007,7 @@ static const struct sysdef SYSTEMS[] = {
     {"Game Boy", "gb", "gambatte_libretro.so", ".gb .dmg .zip", "1.1111"},          /* 160x144, square pixels */
     {"Game Boy Color", "gbc", "gambatte_libretro.so", ".gbc .zip", "1.1111"},
     {"Game Boy Advance", "gba", "mgba_libretro.so", ".gba .agb .zip", "1.5"},   /* 240x160 */
+    {"ColecoVision", "colecovision", "gearcoleco_libretro.so", ".col .cv .bin .rom .zip", "1.3333"}, /* 256x192, needs bios/colecovision.rom */
     {"Game Gear", "gamegear", "genesis_plus_gx_libretro.so", ".gg .bin .zip", "1.1111"}, /* 160x144 */
     {"Sega Master System", "mastersystem", "genesis_plus_gx_libretro.so", ".sms .bin .zip", "1.3333"}, /* 256x192, 4:3 */
     {"Sega Genesis", "genesis", "genesis_plus_gx_libretro.so", ".md .mdx .gen .smd .bin .zip", "1.3333"}, /* Mega Drive, 4:3 */
@@ -2555,6 +2556,7 @@ static const struct coredef CORES[] = {
     {"mgba_libretro.so", "mGBA (Game Boy Advance)"},
     {"genesis_plus_gx_libretro.so", "Genesis Plus GX (Sega 8/16-bit)"},
     {"snes9x_libretro.so", "Snes9x (Super Nintendo)"},
+    {"gearcoleco_libretro.so", "Gearcoleco (ColecoVision)"},
     {"mednafen_wswan_libretro.so", "Beetle Cygne (WonderSwan)"},
     {"fbalpha2012_cps1_libretro.so", "FBAlpha 2012 CPS1"},
     {"fbalpha2012_cps2_libretro.so", "FBAlpha 2012 CPS2"},
@@ -3320,7 +3322,7 @@ static int run_core_tests(const char *dir)
     cores_dir = dir;
     share_mounted = 1;
     core_make_dirs();
-    bad += check(NCORES == 21, "core table has one entry per distinct SYSTEMS core");
+    bad += check(NCORES == 22, "core table has one entry per distinct SYSTEMS core");
     for (int s = 0; s < NSYS; s++) {
         int f = 0;
         for (int i = 0; i < NCORES; i++) f |= !strcmp(CORES[i].file, SYSTEMS[s].core);
