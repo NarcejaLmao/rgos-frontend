@@ -180,43 +180,101 @@ static int bright;                                       /* Settings > General: 
 #define BRIGHT_STEP 10
 static const char *bl_dir = "/sys/class/backlight";      /* test hook */
 
-/* The first backlight that reports max_brightness. Returns its max (>0) and fills `path` with its brightness file, 0 if none. */
+/* Backlight backends:
+ *  1. /sys/class/backlight/<x>/{brightness,max_brightness} when the kernel provides one;
+ *  2. the Allwinner display driver (/dev/disp, DISP_LCD_{SET,GET}_BRIGHTNESS, 0..255), which is what the
+ *     TrimUI kernels use: they register no backlight class at all (see "/sys/class/backlight" in boot.log). */
+#define DISP_LCD_SET_BRIGHTNESS 0x102
+#define DISP_LCD_GET_BRIGHTNESS 0x103
+#define DISP_MAX 255
+static const char *disp_dev = "/dev/disp";               /* test hook */
+static int disp_fd = -2;                                 /* -2 = not probed yet, -1 = unusable */
+
+static int disp_get(void)                                /* current raw level 0..255, -1 on error */
+{
+    unsigned long a[4] = {0, 0, 0, 0};
+    if (disp_fd < 0) return -1;
+    int r = ioctl(disp_fd, DISP_LCD_GET_BRIGHTNESS, a);
+    return r < 0 || r > DISP_MAX ? -1 : r;
+}
+
+static int disp_set(int v)
+{
+    unsigned long a[4] = {0, (unsigned long)v, 0, 0};
+    if (disp_fd < 0) return -1;
+    return ioctl(disp_fd, DISP_LCD_SET_BRIGHTNESS, a) < 0 ? -1 : 0;
+}
+
+static int disp_ok(void)                                 /* 1 when /dev/disp answers a brightness query */
+{
+    if (disp_fd == -2) {
+        disp_fd = open(disp_dev, O_RDWR | O_CLOEXEC);
+        if (disp_fd >= 0 && disp_get() < 0) { close(disp_fd); disp_fd = -1; }
+    }
+    return disp_fd >= 0;
+}
+
+/* The first backlight that reports max_brightness. Returns its max (>0) and fills `path` with its brightness file,
+ * 0 if none. With no sysfs backlight but a working /dev/disp it returns DISP_MAX and an empty `path`. */
 static int bl_find(char *path, size_t n)
 {
+    if (n) path[0] = 0;
     DIR *d = opendir(bl_dir);
-    if (!d) return 0;
     int max = 0;
-    struct dirent *e;
-    while (!max && (e = readdir(d))) {
-        if (e->d_name[0] == '.') continue;
-        char p[320], b[32];
-        snprintf(p, sizeof p, "%s/%s/max_brightness", bl_dir, e->d_name);
-        int fd = open(p, O_RDONLY);
-        if (fd < 0) continue;
-        ssize_t r = read(fd, b, sizeof b - 1);
-        close(fd);
-        if (r <= 0) continue;
-        b[r] = 0;
-        max = atoi(b);
-        if (max > 0) snprintf(path, n, "%s/%s/brightness", bl_dir, e->d_name);
+    if (d) {
+        struct dirent *e;
+        while (!max && (e = readdir(d))) {
+            if (e->d_name[0] == '.') continue;
+            char p[320], b[32];
+            snprintf(p, sizeof p, "%s/%s/max_brightness", bl_dir, e->d_name);
+            int fd = open(p, O_RDONLY);
+            if (fd < 0) continue;
+            ssize_t r = read(fd, b, sizeof b - 1);
+            close(fd);
+            if (r <= 0) continue;
+            b[r] = 0;
+            max = atoi(b);
+            if (max > 0) snprintf(path, n, "%s/%s/brightness", bl_dir, e->d_name);
+        }
+        closedir(d);
     }
-    closedir(d);
-    return max > 0 ? max : 0;
+    if (max > 0) return max;
+    return disp_ok() ? DISP_MAX : 0;
+}
+
+static int bl_get_raw(const char *path)                  /* current raw level, -1 if unknown */
+{
+    if (!path[0]) return disp_get();
+    char b[32];
+    int fd = open(path, O_RDONLY);
+    if (fd < 0) return -1;
+    ssize_t r = read(fd, b, sizeof b - 1);
+    close(fd);
+    if (r <= 0) return -1;
+    b[r] = 0;
+    return atoi(b);
+}
+
+static int bl_set_raw(const char *path, int v)           /* 0 = done, -1 = failed */
+{
+    if (!path[0]) return disp_set(v);
+    char s[16];
+    int fd = open(path, O_WRONLY);
+    if (fd < 0) return -1;
+    int len = snprintf(s, sizeof s, "%d\n", v);
+    int ok = write(fd, s, (size_t)len) == len;
+    close(fd);
+    return ok ? 0 : -1;
 }
 
 static int bl_apply(void)                                /* write `bright` to the panel; 0 = done, -1 = no backlight or write failed */
 {
-    char path[352], v[16];
+    char path[352];
     int max = bl_find(path, sizeof path);
     if (!max || bright < BRIGHT_STEP) return -1;
     int val = (int)((long)max * bright / 100);
     if (val < 1) val = 1;                                /* never switch the screen off from here */
-    int fd = open(path, O_WRONLY);
-    if (fd < 0) return -1;
-    int len = snprintf(v, sizeof v, "%d\n", val);
-    int ok = write(fd, v, (size_t)len) == len;
-    close(fd);
-    return ok ? 0 : -1;
+    return bl_set_raw(path, val);
 }
 
 
@@ -4733,21 +4791,16 @@ static pid_t game_pid = -1;
  * userspace process and device driver; a KEY_POWER wake event returns here. */
 static int system_suspend(void)
 {
-    char path[352], old[32] = "";
+    char path[352];
     int game_was_running = game_pid > 0;
     if (game_was_running) kill(game_pid, SIGSTOP);
     sync();
 
     /* Blank the panel before entering suspend; restore its exact prior level on resume. */
+    int old = -1;
     if (bl_find(path, sizeof path)) {
-        int fd = open(path, O_RDONLY);
-        if (fd >= 0) {
-            ssize_t n = read(fd, old, sizeof old - 1);
-            if (n > 0) old[n] = 0;
-            close(fd);
-        }
-        fd = open(path, O_WRONLY);
-        if (fd >= 0) { (void)write(fd, "0\\n", 2); close(fd); }
+        old = bl_get_raw(path);
+        bl_set_raw(path, 0);
     }
 
     int fd = open("/sys/power/state", O_WRONLY | O_CLOEXEC);
@@ -4757,10 +4810,7 @@ static int system_suspend(void)
         close(fd);
     }
 
-    if (old[0]) {
-        int bfd = open(path, O_WRONLY);
-        if (bfd >= 0) { (void)write(bfd, old, strnlen(old, sizeof old)); close(bfd); }
-    }
+    if (old >= 0) bl_set_raw(path, old);
     if (game_was_running) kill(game_pid, SIGCONT);
     return ok ? 0 : -1;
 }
