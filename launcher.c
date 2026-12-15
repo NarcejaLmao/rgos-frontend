@@ -94,6 +94,9 @@ static int ev_axis_sign[4] = {1, 1, 1, 1};
 static int uart_role_map[14] = {3,3,3,3,2,3,2,3,3,3,2,2,2,2};
 static int uart_bit_map[14] = {5,4,2,3,0,0,1,1,6,7,2,5,3,4};
 static int mapper_done, mapper_active, mapper_step;
+static int mapper_gave_up;                          /* wizard timed out with no input at all: do not retry this session */
+static long mapper_step_ms;                         /* when the wizard last made progress (timeout base) */
+#define MAPPER_IDLE_MS 45000                        /* no wizard progress for this long: stop waiting, never hang the boot */
 static int mapper_uart_wait_neutral; /* block UART capture until both pad MCUs are released */
 /* Do not accept the next wizard item until the control just captured is released.
  * Several kernels emit duplicate/late events (or multiple events in one read batch),
@@ -3826,6 +3829,7 @@ static void uart_log(void)
  * from EVIOCGABS (H700) or calibrated by the existing UART range learner (Smart Pro). */
 static void mapper_show_step(void)
 {
+    mapper_step_ms = now_ms();
     if (mapper_step < MAPPER_STEPS) snprintf(mapper_text, sizeof mapper_text, "INPUT %d/%d: %s", mapper_step + 1, MAPPER_STEPS, mapper_labels[mapper_step]);
     else snprintf(mapper_text, sizeof mapper_text, "INPUT SETUP COMPLETE - SAVING");
     draw_msg(mapper_text); present(1);
@@ -3844,6 +3848,38 @@ static void mapper_advance(void)
         return;
     }
     mapper_show_step();
+}
+/* The first-boot wizard used to wait for input forever: if one control never arrives (a stick the kernel does not
+ * expose, a button on an unexpected device) the unit looked frozen on first boot. Now it gives up on its own. */
+static void mapper_watchdog(void)
+{
+    if (!mapper_active) return;
+#if defined(RGOS_EVDEV_PAD) && DEV_HAS_STICKS
+    if (mapper_step >= 14 && mapper_step < MAPPER_STEPS) {       /* stick steps: skip them if no stick axis exists */
+        int sticks = 0;
+        for (int d = 0; d < MAX_EV && !sticks; d++) {
+            if (ev_fd[d] <= 0 || !ev_is_pad[d]) continue;
+            for (int c = 0; c < ABS_CNT; c++)
+                if (c != ABS_HAT0X && c != ABS_HAT0Y && c != ABS_HAT1X && c != ABS_HAT1Y && ev_abs_valid[d][c]) { sticks = 1; break; }
+        }
+        if (!sticks) {
+            glog("input mapper: no analog stick axes reported, skipping stick steps");
+            mapper_step = MAPPER_STEPS - 1;
+            mapper_advance();
+            return;
+        }
+    }
+#endif
+    if (now_ms() - mapper_step_ms < MAPPER_IDLE_MS) return;
+    if (mapper_step == 0) {                                      /* nothing captured at all: leave defaults, retry next boot */
+        glog("input mapper: no input for %d s, giving up for this session", MAPPER_IDLE_MS / 1000);
+        mapper_active = 0; mapper_gave_up = 1; mapper_text[0] = 0;
+        snprintf(status_msg, sizeof status_msg, "Controller setup skipped (no input)");
+        return;
+    }
+    glog("input mapper: stuck at step %d, keeping defaults for the rest", mapper_step + 1);
+    mapper_step = MAPPER_STEPS - 1;                              /* save what was captured; rerun from Settings */
+    mapper_advance();
 }
 static void input_mapper_start(void)
 {
@@ -5131,7 +5167,7 @@ int main(void)
             port_scan();
             ev_scan();
             if (!tz_loaded && tz_tries < 30 && game_pid <= 0) { tz_tries++; tz_sync(); }
-            if (share_mounted && tz_loaded && !mapper_done && !mapper_active && game_pid <= 0 && mapper_input_ready()) input_mapper_start();
+            if (share_mounted && tz_loaded && !mapper_done && !mapper_gave_up && !mapper_active && game_pid <= 0 && mapper_input_ready()) input_mapper_start();
             if (!cores_pre_done && share_mounted && game_pid <= 0) { cores_preinstall(); dirty = 1; }
             if (wifi_hotplug && share_mounted && game_pid <= 0 && screen != SC_PASS && screen != SC_SPLASH) {
                 wifi_hotplug = 0;
@@ -5175,6 +5211,7 @@ int main(void)
             if (pidx[i] >= 0 && ports[i].fd >= 0 && port_pump(&ports[i]) < 0) { close(ports[i].fd); ports[i].fd = -1; }
         for (int i = 0; i < MAX_EV; i++)
             if (evi[i] >= 0 && ev_fd[i] > 0) ev_pump(i);
+        if (mapper_active) { mapper_watchdog(); dirty = 1; }
 
         if (suspend_requested) {
             suspend_requested = 0;
