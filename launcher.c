@@ -1816,6 +1816,7 @@ static const char *wifi_cfg_dir = SHARE_MNT "/config";    /* test hooks */
 static const char *net_dir = "/sys/class/net";
 #define WPA_CONF "/tmp/wpa.conf"
 #define WPA_CTRL "/tmp/wpa"
+#define WPA_LOG  "/tmp/wpa_supplicant.log"
 #define CA_FILE "/etc/ssl/certs/ca-certificates.crt"
 
 /* run argv[0] with a timeout; out != NULL captures stdout (not for daemons: they keep the pipe open), -1 = could not run / timed out */
@@ -1856,7 +1857,7 @@ static int run_cmd(const char *const argv[], char *out, size_t cap, int tmo_s)
     return WIFEXITED(st) ? WEXITSTATUS(st) : -1;
 }
 
-static int wifi_find_if(void)                             /* first wireless interface */
+static int wifi_find_if(void)                             /* the station interface: wlan0 if present, else the lowest-named wireless one */
 {
     DIR *d = opendir(net_dir);
     struct dirent *e;
@@ -1870,7 +1871,12 @@ static int wifi_find_if(void)                             /* first wireless inte
         int ok = !access(p, F_OK);
         if (!ok) { snprintf(p, sizeof p, "%s/%s/phy80211", net_dir, e->d_name); ok = !access(p, F_OK); }
         if (!ok) ok = !strncmp(e->d_name, "wlan", 4) || !strncmp(e->d_name, "wlp", 3);
-        if (ok) { snprintf(wifi_if, sizeof wifi_if, "%.20s", e->d_name); break; }
+        if (!ok) continue;
+        /* readdir order is arbitrary: the XR829 driver registers wlan0 (station) and wlan1 (second virtual interface,
+         * cannot associate) and sysfs may list wlan1 first. Taking "the first one" ran wpa_supplicant on wlan1, which
+         * sat in SCANNING forever. Always prefer wlan0, otherwise the lowest name. */
+        if (!wifi_if[0] || !strcmp(e->d_name, "wlan0") || (strcmp(wifi_if, "wlan0") && strcmp(e->d_name, wifi_if) < 0))
+            snprintf(wifi_if, sizeof wifi_if, "%.20s", e->d_name);
     }
     if (d) closedir(d);
     return wifi_if[0] ? 0 : -1;
@@ -1890,7 +1896,7 @@ static int wifi_make_conf(const char *ssid, const char *psk, char *out, size_t c
     int n = snprintf(out, cap, "ctrl_interface=" WPA_CTRL "\nupdate_config=0\n");
     if (!ssid || !ssid[0]) return 0 <= n && (size_t)n < cap ? 0 : -1;     /* no network saved: just the control socket */
     if (!wifi_text_ok(ssid, 1, 32) || (psk[0] && !wifi_text_ok(psk, 8, 63))) return -1;
-    if (psk[0]) n += snprintf(out + n, cap - (size_t)n, "network={\n\tssid=\"%s\"\n\tpsk=\"%s\"\n\tkey_mgmt=WPA-PSK SAE\n\tieee80211w=1\n}\n", ssid, psk);
+    if (psk[0]) n += snprintf(out + n, cap - (size_t)n, "network={\n\tssid=\"%s\"\n\tpsk=\"%s\"\n\tkey_mgmt=WPA-PSK\n\tscan_ssid=1\n}\n", ssid, psk);
     else n += snprintf(out + n, cap - (size_t)n, "network={\n\tssid=\"%s\"\n\tkey_mgmt=NONE\n}\n", ssid);
     return (size_t)n < cap ? 0 : -1;
 }
@@ -2148,7 +2154,7 @@ static int wifi_start(void)                               /* 0 = running; -1 = s
     if (wifi_find_if()) { wifi_diag(); return -1; }
     mkdir(WPA_CTRL, 0700); mkdir("/var", 0755); mkdir("/var/run", 0755); mkdir("/var/db", 0755); mkdir("/etc", 0755);
     wifi_write_wpa_conf();
-    const char *const sup[] = {"/bin/wpa_supplicant", "-B", "-i", wifi_if, "-c", WPA_CONF, NULL};
+    const char *const sup[] = {"/bin/wpa_supplicant", "-B", "-i", wifi_if, "-c", WPA_CONF, "-f", WPA_LOG, "-d", NULL};
     if (run_cmd(sup, NULL, 0, 15) != 0) { snprintf(status_msg, sizeof status_msg, "Could not start wpa_supplicant"); return -1; }
     const char *const dh[] = {"/bin/dhcpcd", "-4", "-b", "-q", wifi_if, NULL};
     wifi_on = 1;                                           /* allow status polling while DHCP starts */
@@ -2193,6 +2199,20 @@ static int wifi_scan(void)                                /* fills aps[]; -1 = s
     return 0;
 }
 
+static void wifi_log_wpa_tail(void)                      /* last lines of wpa_supplicant's own log, for the bug report */
+{
+    char b[1536];
+    FILE *f = fopen(WPA_LOG, "r");
+    if (!f) { glog("wifi: no %s", WPA_LOG); return; }
+    fseek(f, 0, SEEK_END);
+    long sz = ftell(f);
+    fseek(f, sz > (long)sizeof b - 1 ? sz - ((long)sizeof b - 1) : 0, SEEK_SET);
+    size_t n = fread(b, 1, sizeof b - 1, f);
+    fclose(f);
+    b[n] = 0;
+    for (char *ln = strtok(b, "\n"); ln; ln = strtok(NULL, "\n")) glog("wpa: %s", ln);
+}
+
 static int wifi_connect(const char *ssid, const char *psk)   /* saves the network, reconfigures, waits for an address */
 {
     char c[512];
@@ -2222,7 +2242,8 @@ static int wifi_connect(const char *ssid, const char *psk)   /* saves the networ
         glog("wifi: WPA associated with %.32s but DHCP gave no IPv4 address", wifi_ssid);
     } else {
         snprintf(status_msg, sizeof status_msg, psk[0] ? "Authentication failed; verify password/security" : "Could not associate with network");
-        glog("wifi: association failed ssid=%.32s state=%s (password is not confirmed wrong)", ssid, wifi_wpa_state);
+        glog("wifi: association failed ssid=%.32s if=%s state=%s (password is not confirmed wrong)", ssid, wifi_if, wifi_wpa_state);
+        wifi_log_wpa_tail();
     }
     return -1;
 }
@@ -2904,6 +2925,7 @@ static int run_wifi_tests(const char *dir)
     bad += check(wifi_parse_status("wpa_state=SCANNING\n") == 0 && !wifi_ip[0], "status: not connected");
     bad += check(wifi_parse_status("ssid=Home\nwpa_state=COMPLETED\n") == 1 && wifi_associated && !wifi_ip[0], "status: WPA association is distinct from DHCP address");
     bad += check(wifi_make_conf("Home", "secretpass", c, sizeof c) == 0 && strstr(c, "psk=\"secretpass\"") && strstr(c, "ssid=\"Home\""), "conf: WPA network");
+    bad += check(wifi_make_conf("Home", "secretpass", c, sizeof c) == 0 && !strstr(c, "SAE") && !strstr(c, "ieee80211w"), "conf: WPA2-PSK only (the xradio driver has no SAE/PMF)");
     bad += check(wifi_make_conf("Cafe", "", c, sizeof c) == 0 && strstr(c, "key_mgmt=NONE") && !strstr(c, "psk"), "conf: open network");
     bad += check(wifi_make_conf("", "", c, sizeof c) == 0 && !strstr(c, "network="), "conf: no network, control socket only");
     bad += check(wifi_make_conf("Home", "short", c, sizeof c) < 0 && wifi_make_conf("Home", "bad\"quote1", c, sizeof c) < 0 && wifi_make_conf("Ho\nme", "", c, sizeof c) < 0, "conf: bad password / quote / newline refused");
@@ -2924,6 +2946,9 @@ static int run_wifi_tests(const char *dir)
     bad += check(wifi_find_if() == 0 && !strcmp(wifi_if, "wlan0"), "adapter: first wireless interface found");
     rmdir(p); snprintf(p, sizeof p, "%s/net/wlan0/phy80211", dir); mkdir(p, 0777);
     bad += check(wifi_find_if() == 0 && !strcmp(wifi_if, "wlan0"), "adapter: cfg80211 interface (phy80211, no wireless/) found");
+    char w1[300]; snprintf(w1, sizeof w1, "%s/net/wlan1", dir); mkdir(w1, 0777);
+    bad += check(wifi_find_if() == 0 && !strcmp(wifi_if, "wlan0"), "adapter: wlan0 preferred over wlan1 whatever the directory order");
+    rmdir(w1);
     rmdir(p); rmdir(q);
     bad += check(wifi_find_if() < 0, "adapter: only a wired interface -> none");
     char o[64];
