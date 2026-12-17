@@ -169,7 +169,7 @@ static int stick_fmt = SF_BE16;
 static unsigned stick_inv = DEV_STICK_INV;               /* bit 0 LX, 1 LY, 2 RX, 3 RY inverted (device.h default) */
 static int clock12;                                      /* Settings > General: 12 hour clock (1) or 24 hour (0) */
 static int flip_x, flip_y;                               /* Settings > Controller: flip X / Y of both sticks (on top of stick_inv) */
-static int theme;                                        /* Settings > Customizability: colour scheme index into THEMES[] (0 = Midnight, the original look) */
+static int theme;                                        /* Settings > Customizability: colour scheme index into THEMES[] (0 = Midnight, the default) */
 /* Settings > Customizability > Joystick LEDs (Smart Pro): solid colour of the stick LED rings, written as RRGGBB */
 static const struct { const char *name, *hex; } LEDS[] = {
     {"White", "FFFFFF"}, {"Red", "FF0000"}, {"Orange", "FF8000"}, {"Yellow", "FFFF00"}, {"Green", "00FF00"},
@@ -796,6 +796,8 @@ static void icon(int kind, int cx, int cy, int sz, rgb fg, rgb bg)
 enum { SC_HOME, SC_GAMES, SC_SETTINGS, SC_ROMS, SC_SPLASH, SC_GENERAL, SC_TZ, SC_FAV, SC_HIST, SC_CONTROLLER, SC_CUSTOM, SC_HOMELAYOUT, SC_CONN, SC_WIFI, SC_PASS };
 enum { HB_GAMES, HB_FAV, HB_HIST, HB_SETTINGS, HB_RESTART, HB_POWER, NBTN };   /* home buttons, row by row */
 static const char *const BTN_LABEL[NBTN] = {"Games", "Favorites", "History", "Settings", "Restart", "Power off"};
+static const char *const BTN_DESC[NBTN] = {"Browse your library by system", "Your starred games", "Recently played games",
+                                            "System, controller and display options", "Restart the device", "Shut the device down"};
 static const int BTN_ICON[NBTN] = {I_GAMES, I_STAR, I_CLOCK, I_SETTINGS, I_RESTART, I_POWER};
 
 /* Home layout (Settings > Customizability > Home layout): which buttons show, in which order, and how many per row.
@@ -835,38 +837,82 @@ __attribute__((constructor)) static void home_init(void) { home_reset(); }
 static rgb C_BG, C_BTN, C_BTN_FG, C_SEL, C_SEL_FG, C_RING, C_DIM, C_TITLE, C_CARD, C_BG_TOP, C_BG_BOT,
            C_TRACK_BAR, C_SEL_DIM, C_TRACK, C_TRACK_HI;
 
-struct theme { const char *name; rgb c[15]; };   /* order: BG BTN BTN_FG SEL SEL_FG RING DIM TITLE CARD BG_TOP BG_BOT TRACK_BAR SEL_DIM TRACK TRACK_HI */
+/* Xenon-style schemes: the art is authored in crimson on near-black; every other scheme turns the hue of those
+ * reds while keeping each colour's brightness, so text stays as readable as in the original. Mono drops the colour. */
+extern rgb C_LINE, C_PANEL, C_ACC_L, C_MUTE, C_STRIPE;
+struct theme { const char *name; int hue; float sat; int fixed; rgb c[15]; };   /* fixed: palette in c[] (BG BTN BTN_FG SEL SEL_FG RING DIM TITLE CARD BG_TOP BG_BOT TRACK_BAR SEL_DIM TRACK TRACK_HI) */
 static const struct theme THEMES[] = {
-    {"Midnight", {{10, 11, 16}, {34, 37, 50}, {214, 220, 235}, {238, 242, 252}, {16, 20, 36}, {88, 166, 255}, {112, 118, 140}, {255, 255, 255},
-                  {23, 26, 38}, {18, 21, 32}, {8, 9, 13}, {36, 40, 56}, {96, 104, 130}, {64, 70, 92}, {150, 158, 182}}},
-    {"Daylight", {{235, 238, 245}, {255, 255, 255}, {40, 46, 64}, {30, 36, 56}, {245, 247, 252}, {40, 110, 230}, {120, 128, 150}, {20, 24, 40},
-                  {248, 249, 252}, {244, 246, 251}, {222, 226, 236}, {210, 215, 228}, {150, 158, 180}, {190, 196, 212}, {90, 98, 124}}},
-    {"Forest", {{9, 15, 11}, {28, 44, 34}, {208, 230, 214}, {232, 247, 236}, {12, 30, 18}, {80, 200, 120}, {108, 134, 116}, {255, 255, 255},
-                {19, 30, 23}, {16, 28, 20}, {7, 12, 9}, {32, 48, 38}, {92, 122, 102}, {58, 84, 68}, {140, 176, 152}}},
-    {"Sunset", {{16, 10, 10}, {50, 32, 32}, {240, 218, 208}, {255, 240, 230}, {44, 18, 12}, {255, 138, 76}, {150, 118, 110}, {255, 255, 255},
-                {36, 23, 23}, {34, 18, 20}, {14, 8, 9}, {56, 38, 38}, {136, 104, 96}, {92, 66, 62}, {190, 156, 146}}},
-    {"Violet", {{12, 9, 18}, {40, 32, 58}, {224, 214, 242}, {244, 238, 255}, {28, 18, 52}, {176, 118, 255}, {128, 116, 156}, {255, 255, 255},
-                {27, 22, 40}, {26, 19, 40}, {10, 7, 15}, {44, 36, 64}, {112, 98, 142}, {76, 64, 104}, {166, 152, 198}}},
-    {"Mono", {{10, 10, 10}, {38, 38, 38}, {220, 220, 220}, {240, 240, 240}, {16, 16, 16}, {200, 200, 200}, {120, 120, 120}, {255, 255, 255},
-              {24, 24, 24}, {20, 20, 20}, {8, 8, 8}, {40, 40, 40}, {100, 100, 100}, {70, 70, 70}, {160, 160, 160}}},
-    {"Red", {{0, 0, 0}, {40, 0, 0}, {255, 0, 0}, {255, 0, 0}, {0, 0, 0}, {255, 0, 0}, {150, 0, 0}, {255, 0, 0},
-              {22, 0, 0}, {0, 0, 0}, {0, 0, 0}, {48, 0, 0}, {90, 0, 0}, {80, 0, 0}, {204, 0, 0}}},   /* red on black: BG #000000, text/accent/selection #FF0000 */
+    {"Midnight", 0, 0.0f, 1, {{10, 11, 16}, {34, 37, 50}, {214, 220, 235}, {238, 242, 252}, {16, 20, 36}, {88, 166, 255}, {112, 118, 140}, {255, 255, 255}, {23, 26, 38}, {18, 21, 32}, {8, 9, 13}, {36, 40, 56}, {96, 104, 130}, {64, 70, 92}, {150, 158, 182}}},
+    {"Daylight", 0, 0.0f, 1, {{235, 238, 245}, {255, 255, 255}, {40, 46, 64}, {30, 36, 56}, {245, 247, 252}, {40, 110, 230}, {120, 128, 150}, {20, 24, 40}, {248, 249, 252}, {244, 246, 251}, {222, 226, 236}, {210, 215, 228}, {150, 158, 180}, {190, 196, 212}, {90, 98, 124}}},
+    {"Forest", 0, 0.0f, 1, {{9, 15, 11}, {28, 44, 34}, {208, 230, 214}, {232, 247, 236}, {12, 30, 18}, {80, 200, 120}, {108, 134, 116}, {255, 255, 255}, {19, 30, 23}, {16, 28, 20}, {7, 12, 9}, {32, 48, 38}, {92, 122, 102}, {58, 84, 68}, {140, 176, 152}}},
+    {"Sunset", 0, 0.0f, 1, {{16, 10, 10}, {50, 32, 32}, {240, 218, 208}, {255, 240, 230}, {44, 18, 12}, {255, 138, 76}, {150, 118, 110}, {255, 255, 255}, {36, 23, 23}, {34, 18, 20}, {14, 8, 9}, {56, 38, 38}, {136, 104, 96}, {92, 66, 62}, {190, 156, 146}}},
+    {"Violet", 0, 0.0f, 1, {{12, 9, 18}, {40, 32, 58}, {224, 214, 242}, {244, 238, 255}, {28, 18, 52}, {176, 118, 255}, {128, 116, 156}, {255, 255, 255}, {27, 22, 40}, {26, 19, 40}, {10, 7, 15}, {44, 36, 64}, {112, 98, 142}, {76, 64, 104}, {166, 152, 198}}},
+    {"Mono", 0, 0.0f, 1, {{10, 10, 10}, {38, 38, 38}, {220, 220, 220}, {240, 240, 240}, {16, 16, 16}, {200, 200, 200}, {120, 120, 120}, {255, 255, 255}, {24, 24, 24}, {20, 20, 20}, {8, 8, 8}, {40, 40, 40}, {100, 100, 100}, {70, 70, 70}, {160, 160, 160}}},
+    {"Red", 0, 0.0f, 1, {{0, 0, 0}, {40, 0, 0}, {255, 0, 0}, {255, 0, 0}, {0, 0, 0}, {255, 0, 0}, {150, 0, 0}, {255, 0, 0}, {22, 0, 0}, {0, 0, 0}, {0, 0, 0}, {48, 0, 0}, {90, 0, 0}, {80, 0, 0}, {204, 0, 0}}},
+    {"Crimson", 0, 1.0f, 0, {{0}}}, {"Orange", 28, 1.0f, 0, {{0}}}, {"Gold", 48, 1.0f, 0, {{0}}}, {"Green", 135, 0.85f, 0, {{0}}},
+    {"Teal", 182, 0.9f, 0, {{0}}}, {"Blue", 223, 0.9f, 0, {{0}}}, {"Purple", 275, 0.85f, 0, {{0}}}, {"Pink", 330, 0.85f, 0, {{0}}},
+    {"Xenon Mono", 0, 0.0f, 0, {{0}}},
 };
 #define NTHEMES ((int)(sizeof THEMES / sizeof THEMES[0]))
+
+rgb C_LINE, C_PANEL, C_ACC_L, C_MUTE, C_STRIPE;
+
+static rgb tint_rgb(rgb c, int t)
+{
+    if (!t || !THEMES[t].sat) {
+        if (t && !THEMES[t].sat) { int y = (int)(.299f * c.r + .587f * c.g + .114f * c.b + .5f); return RGB(y, y, y); }
+        return c;
+    }
+    float r = c.r, g = c.g, b = c.b, v[3];
+    float hi = fmaxf(r, fmaxf(g, b)), lo = fminf(r, fminf(g, b)), d = hi - lo;
+    float h = d <= 0 ? 0 : hi == r ? 60 * (g - b) / d : hi == g ? 120 + 60 * (b - r) / d : 240 + 60 * (r - g) / d;
+    float want = .299f * r + .587f * g + .114f * b;
+    h = fmodf(h + THEMES[t].hue + 720, 360);
+    d *= THEMES[t].sat;
+    for (int i = 0; i < 3; i++) {
+        float k = fmodf((i == 0 ? 5 : i == 1 ? 3 : 1) + h / 60, 6), m = fminf(k, 4 - k);
+        v[i] = hi - d * (m < 0 ? 0 : m > 1 ? 1 : m);
+    }
+    float got = .299f * v[0] + .587f * v[1] + .114f * v[2];
+    for (int i = 0; i < 3; i++) {
+        if (got > want) v[i] *= want / got;
+        else if (got < 255) v[i] += (255 - v[i]) * (want - got) / (255 - got);
+        if (v[i] < 0) v[i] = 0;
+        if (v[i] > 255) v[i] = 255;
+    }
+    return RGB((int)(v[0] + .5f), (int)(v[1] + .5f), (int)(v[2] + .5f));
+}
 
 static void theme_apply(int t)
 {
     if (t < 0 || t >= NTHEMES) t = 0;
     theme = t;
-    const rgb *c = THEMES[t].c;
-    C_BG = c[0]; C_BTN = c[1]; C_BTN_FG = c[2]; C_SEL = c[3]; C_SEL_FG = c[4]; C_RING = c[5]; C_DIM = c[6]; C_TITLE = c[7];
-    C_CARD = c[8]; C_BG_TOP = c[9]; C_BG_BOT = c[10]; C_TRACK_BAR = c[11]; C_SEL_DIM = c[12]; C_TRACK = c[13]; C_TRACK_HI = c[14];
+    if (THEMES[t].fixed) {                              /* original gray/blue palettes */
+        const rgb *c = THEMES[t].c;
+        C_BG = c[0]; C_BTN = c[1]; C_BTN_FG = c[2]; C_SEL = c[3]; C_SEL_FG = c[4]; C_RING = c[5]; C_TITLE = c[7];
+        C_CARD = c[8]; C_BG_TOP = c[9]; C_BG_BOT = c[10]; C_TRACK_BAR = c[11]; C_SEL_DIM = c[12]; C_TRACK = c[13]; C_TRACK_HI = c[14];
+        C_DIM = c[2]; C_MUTE = c[6];
+        C_LINE = c[11]; C_PANEL = c[1]; C_ACC_L = c[5]; C_STRIPE = c[8];
+        return;
+    }
+    rgb black = tint_rgb(RGB(8, 0, 3), t), shade = tint_rgb(RGB(24, 0, 6), t), white = tint_rgb(RGB(255, 244, 244), t);
+    rgb dim = tint_rgb(RGB(216, 168, 172), t), mute = tint_rgb(RGB(150, 84, 92), t), red = tint_rgb(RGB(232, 40, 52), t);
+    rgb redl = tint_rgb(RGB(255, 112, 120), t), redm = tint_rgb(RGB(150, 18, 32), t), redd = tint_rgb(RGB(74, 8, 18), t);
+    rgb panel = tint_rgb(RGB(44, 6, 14), t);
+    C_BG = black; C_BG_TOP = shade; C_BG_BOT = black;
+    C_BTN = panel; C_BTN_FG = dim; C_SEL = red; C_SEL_FG = white; C_RING = redl; C_DIM = dim; C_TITLE = white;
+    C_CARD = tint_rgb(RGB(30, 3, 9), t); C_TRACK_BAR = redd; C_SEL_DIM = tint_rgb(RGB(255, 206, 210), t);
+    C_TRACK = redm; C_TRACK_HI = redl;
+    C_LINE = redm; C_PANEL = panel; C_ACC_L = redl; C_MUTE = mute; C_STRIPE = tint_rgb(RGB(20, 2, 6), t);
 }
 
 __attribute__((constructor)) static void theme_init(void) { theme_apply(0); }   /* the colours are variables: set the default before anything draws */
 
-#define STATUS_CY (LH * 58 / 1000)                        /* status bar (clock, battery, toast) centre line */
-#define STATUS_X (LW * 5 / 100)
+#define HDR_H (LH * 100 / 1000)                           /* header bar height */
+#define FTR_Y (LH * 865 / 1000)                           /* top of the footer bar */
+#define FOOT_CY ((FTR_Y + LH) / 2)                        /* footer centre line (key hints, counters) */
+#define STATUS_CY (HDR_H / 2)                             /* header centre line (clock, title, wifi, battery, toast) */
+#define STATUS_X (LW * 3 / 100)
 
 /* ---- animation ----
  * Nothing runs on a timer: the main loop sets ui_dt (seconds since the previous frame) and every
@@ -902,6 +948,28 @@ static rgb bg_at(int y)                                  /* vertical background 
 static void draw_bg(void)
 {
     for (int y = 0; y < LH; y++) fill_rect(0, y, LW, 1, bg_at(y));
+}
+
+/* Xenon-style bars: a darker header band with an accent rule under it, a footer band with an accent rule above it */
+static void draw_chrome(int splash)
+{
+    if (splash) return;
+    int px = LH >= 600 ? 2 : 1;
+    rgb hb = mixc(C_BG, C_BG_TOP, 0.55f), fb = mixc(C_BG, C_BG_TOP, 0.35f);
+    fill_rect(0, 0, LW, HDR_H, hb);
+    fill_rect(0, HDR_H - px - 1, LW, px, C_LINE);
+    fill_rect(0, HDR_H - 1, LW, 1, C_BG);
+    fill_rect(0, FTR_Y, LW, LH - FTR_Y, fb);
+    fill_rect(0, FTR_Y, LW, px, C_LINE);
+}
+
+static char status_msg[64];
+
+/* screen title, centred in the header (hidden while a toast takes its place) */
+static void draw_title(const char *t)
+{
+    if (status_msg[0]) return;
+    ftext_c(FT_LABEL, LW / 2, STATUS_CY, t, C_TITLE, mixc(C_BG, C_BG_TOP, 0.55f));
 }
 
 /* chevron "> " or "< " in a sz x sz box, supersampled; fg over bg */
@@ -946,52 +1014,51 @@ static void draw_switch(int x, int cy, int w, int h, float knob, rgb off, rgb bg
     rrect(kx, y + 3, d, d, d / 2, C_TITLE, mixc(C_RING, off, knob));
 }
 
-/* key hints: "A=Select,B=Back"; "<>" draws left/right arrows. Centred on cx at height cy. */
-static void draw_hints(int cx, int cy, const char *spec)
+/* key hints: "A=Select,B=Back"; "<>" draws left/right arrows. Left-aligned from x (Xenon footer): white keycap, dark glyph. */
+static void draw_hints(int x, int cy, const char *spec)
 {
-    int ph = fcap(FT_SMALL) + LH * 16 / 720, gi = LH * 10 / 720, go = LH * 34 / 720;
-    int kw[8], lw[8], n = 0;
+    int ph = fcap(FT_SMALL) + LH * 20 / 720, gi = LH * 11 / 720, go = LH * 30 / 720;
     char key[8][4], lab[8][32];
+    int kw[8], n = 0;
     for (const char *p = spec; *p && n < 8;) {
         const char *e = strchr(p, ',');
         size_t len = e ? (size_t)(e - p) : strlen(p);
         const char *eq = memchr(p, '=', len);
         if (eq) {
-            snprintf(key[n], sizeof key[n], "%.*s", (int)(eq - p) > 2 ? 2 : (int)(eq - p), p);
+            snprintf(key[n], sizeof key[n], "%.*s", (int)(eq - p) > 3 ? 3 : (int)(eq - p), p);
             snprintf(lab[n], sizeof lab[n], "%.*s", (int)(p + len - eq - 1) > 31 ? 31 : (int)(p + len - eq - 1), eq + 1);
-            int kwid = ftext_w(FT_SMALL, key[n]) + ph * 7 / 10;
+            int kwid = ftext_w(FT_SMALL, key[n]) + ph * 6 / 10;
             kw[n] = !strcmp(key[n], "<>") ? ph * 17 / 10 : kwid > ph ? kwid : ph;
-            lw[n] = ftext_w(FT_SMALL, lab[n]);
             n++;
         }
         p = e ? e + 1 : p + len;
     }
-    int tot = (n - 1) * go;
-    for (int i = 0; i < n; i++) tot += kw[i] + gi + lw[i];
-    int x = cx - tot / 2;
-    rgb bg = bg_at(cy);
+    rgb bg = bg_at(cy), cap = C_TITLE, lip = mixc(C_TITLE, C_DIM, 0.4f);
+    int lh = ph / 9 > 2 ? ph / 9 : 2;
     for (int i = 0; i < n; i++) {
-        rrect(x, cy - ph / 2, kw[i], ph, ph / 3, C_BTN, bg);
+        rrect(x, cy - ph / 2, kw[i], ph, ph / 4, lip, bg);                   /* bottom lip */
+        rrect(x, cy - ph / 2, kw[i], ph - lh, ph / 4, cap, lip);
         if (!strcmp(key[i], "<>")) {
-            int cs = ph * 45 / 100;
-            chev(x + kw[i] / 4 + 1, cy, cs, -1, C_BTN_FG, C_BTN);
-            chev(x + kw[i] * 3 / 4 - 1, cy, cs, 1, C_BTN_FG, C_BTN);
+            int cs = ph * 42 / 100;
+            chev(x + kw[i] / 4 + 1, cy - lh / 2, cs, -1, C_LINE, cap);
+            chev(x + kw[i] * 3 / 4 - 1, cy - lh / 2, cs, 1, C_LINE, cap);
         } else {
-            ftext_c(FT_SMALL, x + kw[i] / 2, cy, key[i], C_BTN_FG, C_BTN);
+            ftext_c(FT_SMALL, x + kw[i] / 2, cy - lh / 2, key[i], C_LINE, cap);
         }
         x += kw[i] + gi;
-        ftext_l(FT_SMALL, x, cy, lab[i], C_DIM, bg);
-        x += lw[i] + go;
+        ftext_l(FT_SMALL, x, cy, lab[i], C_TITLE, bg);
+        x += ftext_w(FT_SMALL, lab[i]) + go;
     }
 }
 
 /* toast line above the hints: the last status message */
 static void draw_toast(int cy, const char *msg)
 {
-    int w = ftext_w(FT_SMALL, msg) + LH * 44 / 720, h = fcap(FT_SMALL) + LH * 20 / 720;
-    rgb bg = bg_at(cy);
-    rrect(LW / 2 - w / 2, cy - h / 2, w, h, h / 2, C_CARD, bg);
-    ftext_c(FT_SMALL, LW / 2, cy, msg, C_RING, C_CARD);
+    int w = ftext_w(FT_SMALL, msg) + LH * 44 / 720, h = fcap(FT_SMALL) + LH * 22 / 720;
+    rgb bg = mixc(C_BG, C_BG_TOP, 0.55f);
+    rrect(LW / 2 - w / 2, cy - h / 2, w, h, h / 5, C_RING, bg);
+    rrect(LW / 2 - w / 2 + 2, cy - h / 2 + 2, w - 4, h - 4, h / 5, C_LINE, C_RING);
+    ftext_c(FT_SMALL, LW / 2, cy, msg, C_TITLE, C_LINE);
 }
 
 /* ---- systems and game lists (Games menu) ----
@@ -1282,11 +1349,15 @@ static void draw_game_cover(void)
     if (rom_sel < 0 || rom_sel >= rom_n || sys_sel < 0 || sys_sel >= NSYS)
         return;
 
-    int box_w = LW * 25 / 100, box_h = LH * 48 / 100;
-    int bx = LW * 70 / 100, by = LH * 29 / 100;
+    int box_w = LW * 25 / 100, box_h = LH * 46 / 100;
+    int bx = LW - STATUS_X - box_w - 4, by = HDR_H + LH * 40 / 1000;
     if (box_w < 40) box_w = 40;
     if (box_h < 50) box_h = 50;
-    rrect(bx - 5, by - 5, box_w + 10, box_h + 10, 8, C_CARD, bg_at(by + box_h / 2));
+    int bd = LH >= 600 ? 3 : 2;
+    rgb pbg = bg_at(by + box_h / 2);
+    rrect(bx - bd + 3, by - bd + 3, box_w + 2 * bd, box_h + 2 * bd, 4, mixc(C_BG, RGB(0, 0, 0), 0.4f), pbg);   /* hard shadow */
+    rrect(bx - bd, by - bd, box_w + 2 * bd, box_h + 2 * bd, 4, C_LINE, pbg);
+    rrect(bx, by, box_w, box_h, 2, C_CARD, C_LINE);
 
     char key[640];
     snprintf(key, sizeof key, "%s/%s/%dx%d", SYSTEMS[sys_sel].dir, rom_name[rom_sel], box_w, box_h);
@@ -1310,15 +1381,15 @@ static void draw_game_cover(void)
 static void draw_list(int id, const char *title, int n, int sel, int *top, rowfn rf, const char *empty, const char *hint)
 {
     struct lanim *la = &lanim[id & 15];
-    int ty = LH * 125 / 1000;
-    ftext_c(FT_TITLE, LW / 2, ty, title, C_TITLE, bg_at(ty));
+    draw_title(title);
 
-    int w = LW * (id == SC_ROMS ? 57 : 64) / 100;
-    int x0 = id == SC_ROMS ? LW * 5 / 100 : (LW - w) / 2;
-    int y0 = LH * 20 / 100;
-    int rh = LH * 85 / 1000, gap = LH * 12 / 1000, pitch = rh + gap, rad = rh / 4, pad = rh * 40 / 100;
-    int rows = (LH * 87 / 100 - y0 + gap) / pitch;
+    int sbw = LH * 6 / 720 > 3 ? LH * 6 / 720 : 3;
+    int x0 = STATUS_X;
+    int w = id == SC_ROMS ? LW * 56 / 100 : LW - 2 * x0 - sbw * 3;
+    int y0 = HDR_H + LH * 24 / 1000, rh = LH * 75 / 1000, pitch = rh, rad = rh / 9 > 3 ? rh / 9 : 3, pad = rh * 40 / 100;
+    int rows = (FTR_Y - LH * 22 / 1000 - y0) / pitch;
     if (rows < 1) rows = 1;
+    int bd = LH >= 600 ? 2 : 1;
 
     if (n == 0) {
         ftext_c(FT_BODY, LW / 2, LH / 2, empty, C_DIM, bg_at(LH / 2));
@@ -1334,24 +1405,28 @@ static void draw_list(int id, const char *title, int n, int sel, int *top, rowfn
         la->pos = follow(la->pos, (float)sel, 22.0f);
         la->top = follow(la->top, (float)*top, 16.0f);
 
-        CL0 = y0 - 6;                                   /* rows scroll under the edges of this band */
-        CL1 = y0 + rows * pitch - gap + 6;
+        CL0 = y0;                                       /* rows scroll under the edges of this band */
+        CL1 = y0 + rows * pitch;
         int first = (int)floorf(la->top), last = (int)ceilf(la->top) + rows;
         if (last > n - 1) last = n - 1;
-        for (int i = first; i <= last; i++) {           /* cards */
+        for (int i = first; i <= last; i++) {           /* striped rows */
             int y = y0 + (int)((i - la->top) * pitch + 0.5f);
-            rrect(x0, y, w, rh, rad, C_CARD, bg_at(y + rh / 2));
+            if (i & 1) fill_rect(x0, y, w, rh - 1, C_STRIPE);
         }
-        int hy = y0 + (int)((la->pos - la->top) * pitch + 0.5f), ring = LH * 4 / 720 > 2 ? LH * 4 / 720 : 2;
+        int hy = y0 + (int)((la->pos - la->top) * pitch + 0.5f);
         rgb hbg = bg_at(hy + rh / 2);
-        rrect(x0 - ring, hy - ring, w + 2 * ring, rh + 2 * ring, rad + ring, C_RING, hbg);   /* same ring as the home buttons */
-        rrect(x0 - 1, hy - 1, w + 2, rh + 2, rad + 1, hbg, C_RING);
-        rrect(x0, hy, w, rh, rad, C_SEL, hbg);
+        CL0 = y0 - 4; CL1 = y0 + rows * pitch + 4;
+        rrect(x0 + 3, hy + 3, w, rh - 1, rad, mixc(C_BG, RGB(0, 0, 0), 0.35f), hbg);              /* hard shadow */
+        rrect(x0, hy, w, rh - 1, rad, C_RING, hbg);                                                /* light border */
+        rrect(x0 + bd, hy + bd, w - 2 * bd, rh - 1 - 2 * bd, rad > bd ? rad - bd : 1, C_SEL, C_RING);
+        fill_rect(x0 + rad + 2, hy + bd + 2, w - 2 * rad - 4, 1, mixc(C_RING, C_SEL, 0.55f));     /* top gloss */
+        CL0 = y0; CL1 = y0 + rows * pitch;
         for (int i = first; i <= last; i++) {           /* content, colours follow how much of the highlight is on the row */
             int y = y0 + (int)((i - la->top) * pitch + 0.5f), cy = y + rh / 2;
             float t = 1.0f - fabsf((float)i - la->pos);
             if (t < 0) t = 0;
-            rgb fill = mixc(C_SEL, C_CARD, t), fg = mixc(C_SEL_FG, C_BTN_FG, t), dim = mixc(C_SEL_DIM, C_DIM, t);
+            rgb base = (i & 1) ? C_STRIPE : bg_at(cy);
+            rgb fill = mixc(C_SEL, base, t), fg = mixc(C_SEL_FG, C_DIM, t), dim = mixc(C_SEL_DIM, C_MUTE, t);
             struct row r;
             memset(&r, 0, sizeof r);
             rf(i, &r);
@@ -1361,7 +1436,7 @@ static void draw_list(int id, const char *title, int n, int sel, int *top, rowfn
                 float *k = &la->knob[i & 7];
                 if (*k < 0) *k = (float)r.on;
                 *k = follow(*k, (float)r.on, 20.0f);
-                draw_switch(xr - sw, cy, sw, sh, *k, mixc(C_TRACK_HI, C_TRACK, t), fill);
+                draw_switch(xr - sw, cy, sw, sh, *k, mixc(C_LINE, C_TRACK_BAR, t), fill);
                 xr -= sw + pad / 2;
             } else if (r.kind == RK_CHEV) {
                 int cs = rh * 30 / 100;
@@ -1385,19 +1460,19 @@ static void draw_list(int id, const char *title, int n, int sel, int *top, rowfn
         CL1 = 1 << 20;
 
         if (n > rows) {                                 /* scrollbar */
-            int bw = LH * 6 / 720 > 3 ? LH * 6 / 720 : 3, bx = x0 + w + LW * 14 / 1000, bh = rows * pitch - gap;
+            int bx = x0 + w + sbw * 2 - (id == SC_ROMS ? sbw : 0), bh = rows * pitch - 1;
             int th = bh * rows / n;
-            if (th < bw * 4) th = bw * 4;
+            if (th < sbw * 4) th = sbw * 4;
             float f = n > rows ? la->top / (float)(n - rows) : 0;
-            rrect(bx, y0, bw, bh, bw / 2, C_CARD, bg_at(y0 + bh / 2));
-            rrect(bx, y0 + (int)((bh - th) * f + 0.5f), bw, th, bw / 2, C_BTN_FG, C_CARD);
+            rrect(bx, y0, sbw, bh, sbw / 2, C_STRIPE, bg_at(y0 + bh / 2));
+            rrect(bx, y0 + (int)((bh - th) * f + 0.5f), sbw, th, sbw / 2, C_RING, C_STRIPE);
             char c[40];
             snprintf(c, sizeof c, "%d / %d", sel + 1, n);
-            ftext_r(FT_SMALL, x0 + w, LH * 93 / 100, c, C_DIM, bg_at(LH * 93 / 100));
+            ftext_r(FT_SMALL, LW - STATUS_X, FOOT_CY, c, C_MUTE, mixc(C_BG, C_BG_TOP, 0.35f));
         }
     }
-    if (status_msg[0]) draw_toast(STATUS_CY, status_msg);          /* top centre, between the clock and the battery */
-    draw_hints(LW / 2, LH * 93 / 100, hint);
+    if (status_msg[0]) draw_toast(STATUS_CY, status_msg);          /* header centre, between the clock and the battery */
+    draw_hints(STATUS_X, FOOT_CY, hint);
 }
 
 /* On-screen input/serial debug block. Off by default; build with -DRGOS_DIAG to bring it back. */
@@ -2634,33 +2709,33 @@ static void draw_screen(int screen, int sel)
         return;
     }
     if (screen == SC_PASS) {
-        int ty = LH * 125 / 1000;
         char t[120];
         snprintf(t, sizeof t, "Password for %s", kb_ssid);
-        fit_text(t, sizeof t, FT_TITLE, LW * 90 / 100);
-        ftext_c(FT_TITLE, LW / 2, ty, t, C_TITLE, bg_at(ty));
-        int fw = LW * 70 / 100, fx = (LW - fw) / 2, fh = LH * 8 / 100, fy = LH * 21 / 100;
-        rrect(fx, fy, fw, fh, fh / 4, C_CARD, bg_at(fy + fh / 2));
+        fit_text(t, sizeof t, FT_LABEL, LW * 50 / 100);
+        draw_title(t);
+        int fw = LW * 70 / 100, fx = (LW - fw) / 2, fh = LH * 8 / 100, fy = HDR_H + LH * 40 / 1000;
+        rrect(fx, fy, fw, fh, fh / 8, C_LINE, bg_at(fy + fh / 2));
+        rrect(fx + 2, fy + 2, fw - 4, fh - 4, fh / 8, C_CARD, C_LINE);
         char shown[72];
         snprintf(shown, sizeof shown, "%s_", kb_buf);
         if (ftext_w(FT_BODY, shown) > fw - fh) snprintf(shown, sizeof shown, "...%s_", kb_buf + strlen(kb_buf) - 20);
-        ftext_l(FT_BODY, fx + fh / 2, fy + fh / 2, shown, C_BTN_FG, C_CARD);
-        int cw = fw / 10, ch = LH * 9 / 100, gx = (LW - cw * 10) / 2, gy = LH * 33 / 100, g = 4;
+        ftext_l(FT_BODY, fx + fh / 2, fy + fh / 2, shown, C_TITLE, C_CARD);
+        int cw = fw / 10, ch = LH * 9 / 100, gx = (LW - cw * 10) / 2, gy = LH * 27 / 100, g = 4;
         for (int r = 0; r < 5; r++)
             for (int c = 0; c < 10; c++) {
                 int act = r == 4, span = act ? 2 : 1;
                 if (act && (c & 1)) continue;
                 int on = kb_r == r && (act ? kb_c / 2 == c / 2 : kb_c == c);
                 int x = gx + c * cw, y = gy + r * (ch + g);
-                rgb bgc = bg_at(y + ch / 2), fill = on ? C_SEL : C_CARD, fg = on ? C_SEL_FG : C_BTN_FG;
+                rgb bgc = bg_at(y + ch / 2), fill = on ? C_SEL : C_PANEL, fg = on ? C_SEL_FG : C_BTN_FG;
                 char lab[12];
                 if (act) snprintf(lab, sizeof lab, "%s", KB_ACT[c / 2]);
                 else snprintf(lab, sizeof lab, "%c", KB_PAGE[kb_page][r][c]);
-                rrect(x + g / 2, y, cw * span - g, ch, ch / 5, fill, bgc);
+                rrect(x + g / 2, y, cw * span - g, ch, ch / 8, on ? C_RING : C_LINE, bgc);
+                rrect(x + g / 2 + 2, y + 2, cw * span - g - 4, ch - 4, ch / 9, fill, on ? C_RING : C_LINE);
                 ftext_c(FT_BODY, x + cw * span / 2, y + ch / 2, lab, fg, fill);
             }
-        char hint[] = "A=Type  B=Delete  X=Next layout";
-        ftext_c(FT_SMALL, LW / 2, LH * 93 / 100, hint, C_DIM, bg_at(LH * 93 / 100));
+        draw_hints(STATUS_X, FOOT_CY, "A=Type,B=Delete,X=Next layout");
         if (status_msg[0]) draw_toast(STATUS_CY, status_msg);
         return;
     }
@@ -2714,46 +2789,58 @@ static void draw_screen(int screen, int sel)
         return;
     }
 
-    /* home: wordmark and a grid of the visible buttons, home_cols per row, the last row centred on its own */
-    int ty = LH * 125 / 1000;
-    ftext_c(FT_MARK, LW / 2, ty, "RG OS", C_TITLE, bg_at(ty));
+    /* home (Xenon layout): a grid of square tiles, then a name bar with the selected tile's name and a one-line description */
+    draw_title("RG OS");
 
-    int hint_y = LH * 93 / 100;
-    int top = LH * 235 / 1000, bot = LH * 875 / 1000;
+    int top = HDR_H + LH * 50 / 1000, bot = LH * 625 / 1000;
     int n = hv_n, cols = home_cols, rows = (n + cols - 1) / cols;
     if (sel >= n) sel = n - 1;
-    int size = (bot - top) * 100 / (rows * 100 + (rows - 1) * 14);      /* rows + gaps of 14 % */
-    int wmax = LW * 84 / 100 * 100 / (cols * 100 + (cols - 1) * 14);
+    int size = (bot - top) * 100 / (rows * 100 + (rows - 1) * 12);      /* rows + gaps of 12 % */
+    int wmax = LW * 84 / 100 * 100 / (cols * 100 + (cols - 1) * 12);
     if (size > wmax) size = wmax;
     if (size < 1) size = 1;
-    int gap = size * 14 / 100;
+    int gap = size * 12 / 100;
     int y0 = top + (bot - top - (rows * size + (rows - 1) * gap)) / 2;
-    int rad = size * 18 / 100, pop = size / 30 + 3;
-
+    int rad = size * 9 / 100 > 3 ? size * 9 / 100 : 3, bd = LH >= 600 ? 3 : 2;
+    int gridw = cols * size + (cols - 1) * gap;
     if (!hp_init || ui_snap) { for (int i = 0; i < NBTN; i++) hp[i] = i == sel; hp_init = 1; }
     for (int i = 0; i < NBTN; i++) hp[i] = follow(hp[i], i == sel ? 1.0f : 0.0f, 20.0f);
 
-    for (int i = 0; i < n; i++) {
-        int bt = hv[i];
-        int row = i / cols, col = i % cols;
-        int n_in_row = row < rows - 1 ? cols : n - cols * (rows - 1);   /* the last row is centred on its own */
-        int x0 = (LW - (n_in_row * size + (n_in_row - 1) * gap)) / 2;
-        int x = x0 + col * (size + gap), y = y0 + row * (size + gap);
-        float h = hp[i];
-        rgb fill = mixc(C_SEL, C_BTN, h), fg = mixc(C_SEL_FG, C_BTN_FG, h);
-        int pp = (int)(pop * h + 0.5f);
-        rgb bgc = bg_at(y + size / 2);
-        if (h > 0.02f) {                                                /* ring grows and fades in with the button */
-            rgb ringc = mixc(C_RING, bgc, h);
-            rrect(x - pp - 4, y - pp - 4, size + 2 * (pp + 4), size + 2 * (pp + 4), rad + pp + 4, ringc, bgc);
-            rrect(x - pp - 1, y - pp - 1, size + 2 * (pp + 1), size + 2 * (pp + 1), rad + pp + 1, bgc, ringc);
+    for (int pass = 0; pass < 2; pass++)                                /* unfocused tiles first, the focused one on top */
+        for (int i = 0; i < n; i++) {
+            if ((i == sel) != pass) continue;
+            int bt = hv[i];
+            int row = i / cols, col = i % cols;
+            int n_in_row = row < rows - 1 ? cols : n - cols * (rows - 1);   /* the last row is centred on its own */
+            int x0 = (LW - (n_in_row * size + (n_in_row - 1) * gap)) / 2;
+            float h = hp[i];
+            int lift = (int)((size / 28 + 2) * h + 0.5f);
+            int x = x0 + col * (size + gap), y = y0 + row * (size + gap) - lift;
+            rgb bgc = bg_at(y + size / 2);
+            rgb shadow = mixc(C_BG, RGB(0, 0, 0), 0.4f);
+            rrect(x + 3, y + 3 + lift, size, size, rad, shadow, bgc);                      /* hard drop shadow */
+            rgb border = mixc(C_TITLE, C_LINE, h), fill = mixc(C_SEL, C_PANEL, h), fg = mixc(C_SEL_FG, C_BTN_FG, h);
+            rrect(x, y, size, size, rad, border, bgc);
+            rrect(x + bd, y + bd, size - 2 * bd, size - 2 * bd, rad > bd ? rad - bd : 1, fill, border);
+            if (h > 0.05f) fill_rect(x + rad + 2, y + bd + 2, size - 2 * rad - 4, 1, mixc(C_RING, fill, h));   /* top gloss */
+            icon(BTN_ICON[bt], x + size / 2, y + size / 2, size * 52 / 100, fg, fill);
         }
-        rrect(x - pp, y - pp, size + 2 * pp, size + 2 * pp, rad + pp, fill, bgc);
-        icon(BTN_ICON[bt], x + size / 2, y + size * 39 / 100, size * 46 / 100, fg, fill);
-        ftext_c(FT_LABEL, x + size / 2, y + size * 78 / 100, BTN_LABEL[bt], fg, fill);
-    }
 
-    draw_hints(LW / 2, hint_y, "<>=Move,A=Select");
+    int bh = LH * 95 / 1000, bw = gridw > LW * 56 / 100 ? gridw : LW * 56 / 100;
+    if (bw > LW - 2 * STATUS_X) bw = LW - 2 * STATUS_X;
+    int bx = (LW - bw) / 2, by = bot + LH * 38 / 1000;
+    int bt = hv[sel];
+    rgb nbg = bg_at(by + bh / 2);
+    rrect(bx + 3, by + 3, bw, bh, rad, mixc(C_BG, RGB(0, 0, 0), 0.4f), nbg);
+    rrect(bx, by, bw, bh, rad, C_RING, nbg);
+    rrect(bx + bd, by + bd, bw - 2 * bd, bh - 2 * bd, rad > bd ? rad - bd : 1, C_LINE, C_RING);
+    ftext_c(FT_LABEL, LW / 2, by + bh / 2, BTN_LABEL[bt], C_TITLE, C_LINE);
+    int cs = bh * 30 / 100;
+    chev(bx + bh * 45 / 100, by + bh / 2, cs, -1, C_RING, C_LINE);
+    chev(bx + bw - bh * 45 / 100, by + bh / 2, cs, 1, C_RING, C_LINE);
+    ftext_c(FT_SMALL, LW / 2, by + bh + LH * 42 / 1000, BTN_DESC[bt], C_DIM, bg_at(by + bh + LH * 42 / 1000));
+
+    draw_hints(STATUS_X, FOOT_CY, "<>=Move,A=Select");
     draw_diag();
 }
 
@@ -2777,7 +2864,7 @@ static void draw_clock(void)
 {
     char c[12];
     clock_fmt(time(NULL), c, sizeof c);
-    ftext_l(FT_SMALL, STATUS_X, STATUS_CY, c, C_DIM, bg_at(STATUS_CY));
+    ftext_l(FT_SMALL, STATUS_X, STATUS_CY, c, C_TITLE, mixc(C_BG, C_BG_TOP, 0.55f));
 }
 
 /* ---- battery ----
@@ -2794,9 +2881,9 @@ static int draw_battery(void)                           /* returns the left edge
     int tw = ftext_w(FT_SMALL, c), gap = 3 * sc;
     int xr = LW - STATUS_X;                             /* right edge of the whole indicator */
     int ix = xr - nub - bw;                             /* left edge of the icon body */
-    rgb bg = bg_at(STATUS_CY);
+    rgb bg = mixc(C_BG, C_BG_TOP, 0.55f);
 
-    rgb col = (bat_pct <= 15 && !bat_chg) ? RGB(235, 80, 80) : bat_chg ? RGB(90, 210, 120) : C_DIM;
+    rgb col = (bat_pct <= 15 && !bat_chg) ? RGB(255, 200, 60) : bat_chg ? RGB(90, 210, 120) : C_TITLE;
     ftext_l(FT_SMALL, ix - gap - tw, STATUS_CY, c, col, bg);
 
     int by = STATUS_CY - bh / 2;                        /* icon centred on the text */
@@ -2923,7 +3010,7 @@ static void draw_wifi(int xr)                           /* xr = left edge of the
     int sc = LH / 240 > 1 ? LH / 240 : 1;
     int iw = 13 * sc, ih = 9 * sc;
     int ix = xr - 4 * sc - iw, iy = STATUS_CY - ih / 2;
-    rgb bg = bg_at(STATUS_CY);
+    rgb bg = mixc(C_BG, C_BG_TOP, 0.55f);
     rgb on = C_DIM, off = mixc(C_DIM, bg, 0.30f);
     for (int r = 0; r < 9; r++)
         for (int c = 0; c < 13; ) {
@@ -2943,6 +3030,7 @@ static void draw_ui(int screen, int sel)
     if (mapper_active) { draw_msg(mapper_text); return; }
     GX = 0; CL0 = 0; CL1 = 1 << 20;
     draw_bg();
+    draw_chrome(screen == SC_SPLASH);
     if (screen != SC_SPLASH) {
         tr_x = follow(tr_x, 0.0f, 15.0f);
         GX = (int)(tr_dir * tr_x * LW / 12.0f);         /* the screen slides in; the status bar stays put */
@@ -5118,19 +5206,27 @@ static void gm_draw(int off)                          /* off = how much of the p
 {
     memcpy(back.p, gm_snap, (size_t)back.stride * back.h);
     int pw = LW * 32 / 100, x = off - pw;
-    int rh = LH * 85 / 1000, gap = LH * 12 / 1000;
+    int rh = LH * 75 / 1000, rad = rh / 9 > 3 ? rh / 9 : 3, bd = LH >= 600 ? 2 : 1;
     GX = 0; CL0 = 0; CL1 = 1 << 20;
     for (int y = 0; y < LH; y++) fill_rect(x, y, pw, 1, bg_at(y));
+    fill_rect(x, 0, pw, HDR_H, mixc(C_BG, C_BG_TOP, 0.55f));
+    fill_rect(x, HDR_H - bd - 1, pw, bd, C_LINE);
+    fill_rect(x, FTR_Y, pw, LH - FTR_Y, mixc(C_BG, C_BG_TOP, 0.35f));
+    fill_rect(x, FTR_Y, pw, bd, C_LINE);
     fill_rect(x + pw - 3, 0, 3, LH, C_RING);
-    ftext_c(FT_TITLE, x + pw / 2, LH * 125 / 1000, "Menu", C_TITLE, bg_at(LH * 125 / 1000));
-    int x0 = x + pw * 8 / 100, w = pw * 84 / 100 - 3, y0 = LH * 22 / 100;
+    ftext_c(FT_LABEL, x + pw / 2, STATUS_CY, "Menu", C_TITLE, mixc(C_BG, C_BG_TOP, 0.55f));
+    int x0 = x + pw * 6 / 100, w = pw * 88 / 100 - 3, y0 = HDR_H + LH * 40 / 1000;
     for (int i = 0; i < GM_N; i++) {
-        int y = y0 + i * (rh + gap), on = i == gm_sel;
-        rgb fill = on ? C_SEL : C_CARD;
-        rrect(x0, y, w, rh, rh / 4, fill, bg_at(y + rh / 2));
-        ftext_l(FT_BODY, x0 + rh * 40 / 100, y + rh / 2, GM_LABEL[i], on ? C_SEL_FG : C_BTN_FG, fill);
+        int y = y0 + i * rh, on = i == gm_sel;
+        rgb pbg = bg_at(y + rh / 2), base = (i & 1) ? C_STRIPE : pbg;
+        if (on) {
+            rrect(x0 + 3, y + 3, w, rh - 1, rad, mixc(C_BG, RGB(0, 0, 0), 0.35f), pbg);
+            rrect(x0, y, w, rh - 1, rad, C_RING, pbg);
+            rrect(x0 + bd, y + bd, w - 2 * bd, rh - 1 - 2 * bd, rad > bd ? rad - bd : 1, C_SEL, C_RING);
+        } else if (i & 1) fill_rect(x0, y, w, rh - 1, C_STRIPE);
+        ftext_l(FT_BODY, x0 + rh * 40 / 100, y + rh / 2, GM_LABEL[i], on ? C_SEL_FG : C_DIM, on ? C_SEL : base);
     }
-    draw_hints(x + pw / 2, LH * 93 / 100, "A=OK,B=Back");
+    draw_hints(x + pw * 6 / 100, FOOT_CY, "A=OK,B=Back");
     present(0);
 }
 
