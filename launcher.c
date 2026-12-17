@@ -3758,6 +3758,35 @@ static void log_line(const char *path, const char *msg)         /* one timestamp
     fclose(f);
 }
 
+/* Why did the RetroArch run that just failed stop? Looks only at the last run in the log (after the final
+ * "retroarch start" header) for the causes we know, and writes a short message for the toast. Returns 1 if it
+ * recognised one. Cores such as Flycast ask for an OpenGL/Vulkan context; RetroArch here only has the
+ * framebuffer driver, so the core refuses to load and RetroArch exits with 1 right away. */
+static int ra_fail_reason(const char *path, char *out, size_t n)
+{
+    char buf[24576];
+    FILE *f = fopen(path, "r");
+    if (!f) return 0;
+    if (fseek(f, 0, SEEK_END) == 0) {
+        long sz = ftell(f);
+        fseek(f, sz > (long)sizeof buf - 1 ? sz - ((long)sizeof buf - 1) : 0, SEEK_SET);
+    }
+    size_t got = fread(buf, 1, sizeof buf - 1, f);
+    fclose(f);
+    buf[got] = 0;
+    char *run = buf, *p;
+    for (p = buf; (p = strstr(p, "===== retroarch start")) != NULL; p++) run = p;
+    if (strstr(run, "Cannot use HW context") || strstr(run, "SET_HW_RENDER: Context refused")) {
+        snprintf(out, n, "Needs GPU rendering (not supported yet)");
+        return 1;
+    }
+    if (strstr(run, "Failed to load content")) {
+        snprintf(out, n, "Core could not load this game");
+        return 1;
+    }
+    return 0;
+}
+
 static void glog(const char *fmt, ...)
 {
     char msg[400];
@@ -5642,10 +5671,19 @@ int main(void)
                     if (!forced && (!WIFEXITED(st) || WEXITSTATUS(st))) sync();      /* failure: make sure the logs reach the card */
                 }
                 game_pid = -1;
-                if (!forced && (!WIFEXITED(st) || WEXITSTATUS(st)))
+                if (!forced && (!WIFEXITED(st) || WEXITSTATUS(st))) {
                     snprintf(status_msg, sizeof status_msg, !WIFEXITED(st) ? "Game crashed" :
                              WEXITSTATUS(st) == 126 ? "Exec failed" :
                              WEXITSTATUS(st) == 127 ? "Loader error (libs)" : "Game exited with an error");
+                    if (WIFEXITED(st) && WEXITSTATUS(st) == 1) {          /* RetroArch's own failure: the log says why */
+                        char why[sizeof status_msg];
+                        if (ra_fail_reason(ra_log, why, sizeof why)) {
+                            snprintf(status_msg, sizeof status_msg, "%s", why);
+                            glog("launch failed: %s", why);
+                            relaunch = 0;                                  /* never loop a game that cannot start */
+                        }
+                    }
+                }
                 uin_release();
                 if (!(relaunch && cur_sys >= 0 && launch_game(cur_sys, cur_rom) == 0)) {
                     shadow_valid = 0; last_full = 0; dirty = 1;
