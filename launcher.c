@@ -1002,6 +1002,49 @@ static void draw_bg(void)
     for (int y = 0; y < LH; y++) fill_rect(0, y, LW, 1, bg_at(y));
 }
 
+/* Background particles: soft glowing motes that drift upwards and sway, drawn over the gradient and under the bars and
+ * screen content. Stateless (every position is a function of the clock and the particle's index), so it needs no
+ * per-frame bookkeeping, costs a few small rounded rects and holds still for screenshots (ui_snap). It keeps the loop
+ * drawing frames; RGOS_PARTICLES=0 turns it off. */
+#define NPART 26
+static int particles_on = -1;
+
+static float part_rand(int i, int k)                     /* deterministic 0..1 per particle and attribute */
+{
+    unsigned h = (unsigned)i * 2654435761u + (unsigned)k * 40503u + 0x9E3779B9u;
+    h ^= h >> 15; h *= 2246822519u; h ^= h >> 13; h *= 3266489917u; h ^= h >> 16;
+    return (float)(h & 0xFFFF) / 65535.0f;
+}
+
+static void draw_particles(void)
+{
+    if (particles_on < 0) { const char *e = getenv("RGOS_PARTICLES"); particles_on = !(e && e[0] == '0'); }
+    if (!particles_on || LH < 64) return;
+    float t = (float)fmod(anim_time(), 3600.0);
+    float u = (float)LH / 720.0f;                         /* sizes are designed for a 720 px high screen */
+    for (int i = 0; i < NPART; i++) {
+        float depth = part_rand(i, 0);                    /* 0 = far (small, slow, faint) .. 1 = near */
+        float sz = (2.0f + 5.0f * depth) * u;
+        float speed = (10.0f + 26.0f * depth) * u;        /* px per second */
+        float span = (float)LH + 4.0f * sz;
+        float y = (float)LH + 2.0f * sz - fmodf(t * speed + part_rand(i, 1) * span, span);
+        float x = part_rand(i, 2) * (float)LW + sinf(t * (0.25f + 0.5f * part_rand(i, 3)) + part_rand(i, 4) * 6.2832f) * 18.0f * u;
+        float life = (y + 2.0f * sz) / span;              /* 1 at the bottom .. 0 at the top: fade in and out */
+        float edge = life < 0.12f ? life / 0.12f : life > 0.88f ? (1.0f - life) / 0.12f : 1.0f;
+        float tw = 0.75f + 0.25f * sinf(t * (0.9f + 1.6f * part_rand(i, 5)) + part_rand(i, 6) * 6.2832f);
+        float a = (0.16f + 0.30f * depth) * clamp01(edge) * tw;
+        if (a < 0.02f) continue;
+        int d = (int)(sz + 0.5f), cx = (int)x, cy = (int)y;
+        if (d < 2) d = 2;
+        rgb col = (i & 1) ? C_RING : mixc(C_RING, C_TITLE, 0.5f);
+        rgb bg = bg_at(cy);
+        int h = d * 3;                                    /* faint halo, then the brighter core */
+        rrect(cx - h / 2, cy - h / 2, h, h, h / 2, mixc(col, bg, a * 0.35f), bg);
+        rrect(cx - d / 2, cy - d / 2, d, d, d / 2, mixc(col, bg, a * 1.6f > 0.7f ? 0.7f : a * 1.6f), mixc(col, bg, a * 0.35f));
+    }
+    if (!ui_snap) ui_busy = 1;
+}
+
 /* Xenon-style bars: a darker header band with an accent rule under it, a footer band with an accent rule above it */
 static void draw_chrome(int splash)
 {
@@ -3148,6 +3191,7 @@ static void draw_ui(int screen, int sel)
     if (mapper_active) { draw_msg(mapper_text); return; }
     GX = 0; CL0 = 0; CL1 = 1 << 20;
     draw_bg();
+    draw_particles();
     draw_chrome(screen == SC_SPLASH);
     if (screen != SC_SPLASH) {
         tr_x = follow(tr_x, 0.0f, 15.0f);
