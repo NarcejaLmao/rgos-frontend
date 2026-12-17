@@ -207,6 +207,7 @@ static const struct { const char *name, *hex; } LEDS[] = {
 };
 #define NLEDS ((int)(sizeof LEDS / sizeof LEDS[0]))
 static int led_color;                                    /* index into LEDS[], 0 = White (the default, not stored) */
+static int led_split, led_color_r;                       /* split: led_color drives the left ring, led_color_r the right */
 static int led_dirty;                                    /* a colour was loaded or changed: the main loop writes it to the LEDs */
 __attribute__((unused)) static const char *led_dir = "/sys/class/led_anim";      /* TrimUI LED animation driver; test hook */
 static int bright;                                       /* Settings > General: screen brightness in percent (10..100), 0 = never set: leave the panel alone */
@@ -1781,7 +1782,7 @@ out:
     return rc;
 }
 
-/* rgos.cfg holds every saved setting: tz=, zone= (only once a zone was picked), flipx=, flipy=, clock12=, brightness=, theme=, ledcolor=, homecols=, homehide=, homeorder= (the last five only when not the default) */
+/* rgos.cfg holds every saved setting: tz=, zone= (only once a zone was picked), flipx=, flipy=, clock12=, brightness=, theme=, ledcolor=, ledsplit=, ledcolorr=, homecols=, homehide=, homeorder= (the last five only when not the default) */
 static int cfg_write(const char *z)                    /* z = zone to store, NULL = none; 0 = stored on SHARE, -1 = not */
 {
     char b[2048];
@@ -1794,6 +1795,7 @@ static int cfg_write(const char *z)                    /* z = zone to store, NUL
     if (bright) CFG_APPEND("brightness=%d\n", bright);
     if (theme) CFG_APPEND("theme=%d\n", theme);
     if (led_color) CFG_APPEND("ledcolor=%d\n", led_color);
+    if (led_split) CFG_APPEND("ledsplit=1\nledcolorr=%d\n", led_color_r);
     if (home_cols != HOME_COLS_DEF) CFG_APPEND("homecols=%d\n", home_cols);
     if (home_hidden) CFG_APPEND("homehide=%u\n", home_hidden);
     {
@@ -1840,6 +1842,14 @@ __attribute__((unused)) static void tz_load(void)           /* SHARE is mounted:
 #if !defined(RGOS_EVDEV_PAD)
             led_dirty = 1;                                        /* the main loop writes it to the LEDs */
 #endif
+        } else if (!strncmp(line, "ledsplit=", 9)) {
+#if !defined(RGOS_EVDEV_PAD)
+            led_split = line[9] == '1';
+            led_dirty = 1;
+#endif
+        } else if (!strncmp(line, "ledcolorr=", 10)) {
+            int v = atoi(line + 10);
+            led_color_r = v > 0 && v < NLEDS ? v : 0;
         } else if (!strncmp(line, "homecols=", 9)) {
             int v = atoi(line + 9);
             if (v >= HOME_COLS_MIN && v <= HOME_COLS_MAX) home_cols = v;
@@ -2043,11 +2053,30 @@ static void gen_row(int i, struct row *r)
     snprintf(r->value, sizeof r->value, "%s", t >= 0 ? TZS[t].name : "Custom");
     r->kind = RK_CHEV;
 }
+#if defined(RGOS_EVDEV_PAD)
+#define NCUST 3
+#else
+#define NCUST (led_split ? 5 : 4)                /* the right stick has its own row when split */
+#endif
 static void cust_row(int i, struct row *r)
 {
     if (i == 1) { snprintf(r->label, sizeof r->label, "Home layout"); r->kind = RK_CHEV; return; }
+#if !defined(RGOS_EVDEV_PAD)
+    if (led_split && i == 3) {
+        snprintf(r->label, sizeof r->label, "Right stick LED");
+        snprintf(r->value, sizeof r->value, "%s", LEDS[led_color_r].name);
+        r->kind = RK_PLAIN;
+        return;
+    }
+    if (i == NCUST - 1) {
+        snprintf(r->label, sizeof r->label, "Separate stick colors");
+        r->kind = RK_SWITCH;
+        r->on = led_split;
+        return;
+    }
+#endif
     if (i == 2) {
-        snprintf(r->label, sizeof r->label, "Joystick LEDs");
+        snprintf(r->label, sizeof r->label, led_split ? "Left stick LED" : "Joystick LEDs");
 #if defined(RGOS_EVDEV_PAD)
         snprintf(r->value, sizeof r->value, "Not available");     /* the LED rings are a Smart Pro (UART pad) feature */
 #else
@@ -2815,7 +2844,6 @@ static void core_make_dirs(void)
     mkdir(p, 0777);
 }
 #define NSET 4
-#define NCUST 3
 #define NHL (NBTN + 2)
 #define NGEN 3
 
@@ -4628,40 +4656,76 @@ static int led_write(const char *name, const char *val)
     return w == (ssize_t)n ? 0 : -1;
 }
 
-/* Put the chosen solid colour on the stick LED rings: 0 = written, -1 = no LED controller here / a write failed.
- * Uses the TrimUI led_anim interface (effect 4 = static colour, endless). Never retried in a loop: led_dirty is cleared either way. */
+/* Put a solid colour on one LED target of the TrimUI led_anim driver: "lr" (both rings), "l" or "r"
+ * (effect 4 = static colour, endless). 0 = written, -1 = a write failed. */
+__attribute__((unused)) static int led_set(const char *side, int color)
+{
+    char name[32], hex[16];
+    snprintf(hex, sizeof hex, "%s\n", LEDS[color].hex);
+    int rc = 0;
+    snprintf(name, sizeof name, "effect_rgb_hex_%s", side);
+    rc |= led_write(name, hex);
+    snprintf(name, sizeof name, "effect_cycles_%s", side);
+    rc |= led_write(name, "-1\n");
+    snprintf(name, sizeof name, "effect_duration_%s", side);
+    rc |= led_write(name, "1000\n");
+    snprintf(name, sizeof name, "effect_%s", side);
+    rc |= led_write(name, "4\n");
+    return rc ? -1 : 0;
+}
+
+/* Put the chosen colours on the stick LED rings: 0 = written, -1 = no LED controller here / a write failed.
+ * Never retried in a loop: led_dirty is cleared either way. */
 __attribute__((unused)) static int led_apply(void)
 {
     led_dirty = 0;
 #if defined(RGOS_EVDEV_PAD)
     return -1;
 #else
-    char hex[16];
-    snprintf(hex, sizeof hex, "%s\n", LEDS[led_color].hex);
     int rc = 0;
-    rc |= led_write("effect_rgb_hex_lr", hex);
-    rc |= led_write("effect_cycles_lr", "-1\n");
-    rc |= led_write("effect_duration_lr", "1000\n");
-    rc |= led_write("effect_lr", "4\n");
+    if (led_split) {
+        rc |= led_set("l", led_color);
+        rc |= led_set("r", led_color_r);
+    } else {
+        rc |= led_set("lr", led_color);
+    }
     rc |= led_write("effect_enable", "1\n");
-    if (rc) glog("led: could not write %s/effect_*_lr (no LED controller, or a different interface)", led_dir);
+    if (rc) glog("led: could not write %s/effect_* (no LED controller, or a different interface)", led_dir);
     return rc ? -1 : 0;
 #endif
 }
 
-static void led_change(int dir)                        /* Settings > Customizability > Joystick LEDs: next (+1) / previous (-1) colour, apply, store */
+#if !defined(RGOS_EVDEV_PAD)
+static void led_changed(void)                         /* apply (main loop) and store */
 {
-#if defined(RGOS_EVDEV_PAD)
-    (void)dir;
-    return;
-#else
-    tz_sync();
-    led_color = (led_color + dir + NLEDS) % NLEDS;
     led_dirty = 1;
     snprintf(status_msg, sizeof status_msg, cfg_write(tz_user ? tz_cur : NULL) == 0 ? "Saved" :
              "Not saved (no SHARE partition): this session only");
+}
+#endif
+
+/* Settings > Customizability: next (+1) / previous (-1) colour. right = the right stick (split only) */
+static void led_change(int right, int dir)
+{
+#if defined(RGOS_EVDEV_PAD)
+    (void)right; (void)dir;
+#else
+    tz_sync();
+    int *c = right ? &led_color_r : &led_color;
+    *c = (*c + dir + NLEDS) % NLEDS;
+    led_changed();
 #endif
 }
+
+#if !defined(RGOS_EVDEV_PAD)
+static void led_split_toggle(void)
+{
+    tz_sync();
+    led_split = !led_split;
+    if (led_split) led_color_r = led_color;           /* start from what both rings show now */
+    led_changed();
+}
+#endif
 
 static void home_changed(void)                        /* Settings > Customizability > Home layout: apply and store */
 {
@@ -5906,8 +5970,11 @@ int main(void)
                 else if (cust_sel == 0 && (k == K_A || k == K_RIGHT)) theme_change(1);
                 else if (cust_sel == 0 && k == K_LEFT) theme_change(-1);
                 else if (cust_sel == 1 && k == K_A) { status_msg[0] = 0; screen = SC_HOMELAYOUT; }
-                else if (cust_sel == 2 && (k == K_A || k == K_RIGHT)) led_change(1);
-                else if (cust_sel == 2 && k == K_LEFT) led_change(-1);
+#if !defined(RGOS_EVDEV_PAD)
+                else if (cust_sel == NCUST - 1 && k == K_A) { led_split_toggle(); cust_sel = NCUST - 1; }   /* stay on the switch */
+#endif
+                else if ((cust_sel == 2 || (led_split && cust_sel == 3)) && (k == K_A || k == K_RIGHT)) led_change(cust_sel == 3, 1);
+                else if ((cust_sel == 2 || (led_split && cust_sel == 3)) && k == K_LEFT) led_change(cust_sel == 3, -1);
                 else if (k == K_B) { status_msg[0] = 0; screen = SC_SETTINGS; }
             } else if (screen == SC_HOMELAYOUT) {
                 if (k == K_UP) hl_sel = (hl_sel + NHL - 1) % NHL;
