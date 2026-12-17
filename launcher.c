@@ -421,6 +421,7 @@ typedef struct { int r, g, b; } rgb;
 static struct fbi *CV;
 static int ROT, LW, LH;                  /* LW x LH = logical (rotated) size */
 static int GX;                           /* horizontal offset of everything drawn (screen transitions) */
+static int CXL = 0, CXR = 1 << 20;       /* only drawn text pixels CXL <= x < CXR (marquee), after the GX shift */
 static int CL0 = 0, CL1 = 1 << 20;       /* only logical rows CL0 <= y < CL1 are drawn (scrolling lists) */
 
 static uint32_t pack(int r, int g, int b)
@@ -447,7 +448,7 @@ static void put(int px, int py, uint32_t c)
 static void lput(int x, int y, uint32_t c)
 {
     x += GX;
-    if (y < CL0 || y >= CL1) return;
+    if (y < CL0 || y >= CL1 || x < CXL || x >= CXR) return;
     switch (ROT) {
     case 90:  put(CV->w - 1 - y, x, c); break;
     case 180: put(CV->w - 1 - x, CV->h - 1 - y, c); break;
@@ -473,6 +474,8 @@ static rgb mixc(rgb a, rgb b, float t)   /* t = how much of a */
 static void fill_rect(int x, int y, int w, int h, rgb c)
 {
     x += GX;
+    if (x < CXL) { w -= CXL - x; x = CXL; }
+    if (x + w > CXR) w = CXR - x;
     if (y < CL0) { h -= CL0 - y; y = CL0; }
     if (y + h > CL1) h = CL1 - y;
     if (w <= 0 || h <= 0) return;
@@ -931,6 +934,17 @@ static float follow(float cur, float tgt, float k)       /* exponential approach
     return cur + d * (1.0f - expf(-k * ui_dt));
 }
 
+static double anim_time(void)                            /* seconds, for looping effects (a fixed instant for screenshots) */
+{
+    if (ui_snap) return 1000.35;
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (double)ts.tv_sec + ts.tv_nsec / 1e9;
+}
+static double ui_enter_t;                                /* when the current screen was entered (entrance animations) */
+static float clamp01(float v) { return v < 0 ? 0 : v > 1 ? 1 : v; }
+static float ease_out(float p) { p = 1.0f - clamp01(p); return 1.0f - p * p * p; }
+
 static float tr_x;                                       /* screen slide-in: 1 -> 0 */
 static int tr_dir = 1;                                   /* +1 = new screen comes in from the right */
 static float hp[8];                                      /* home buttons: 0 = idle, 1 = selected */
@@ -959,6 +973,14 @@ static void draw_chrome(int splash)
     fill_rect(0, 0, LW, HDR_H, hb);
     fill_rect(0, HDR_H - px - 1, LW, px, C_LINE);
     fill_rect(0, HDR_H - 1, LW, 1, C_BG);
+    {   /* a soft highlight sweeps along the header rule */
+        float ph = fmodf((float)anim_time() * 0.22f, 1.5f) - 0.2f;
+        int sx = (int)(ph * LW), sw = LW * 22 / 100;
+        for (int k = 0; k < 4; k++) {
+            int w = sw * (4 - k) / 4;
+            fill_rect(sx + (sw - w) / 2, HDR_H - px - 1, w, px, mixc(C_RING, C_LINE, 0.25f + 0.2f * k));
+        }
+    }
     fill_rect(0, FTR_Y, LW, LH - FTR_Y, fb);
     fill_rect(0, FTR_Y, LW, px, C_LINE);
 }
@@ -1244,7 +1266,7 @@ static void battery_poll(void)
 enum { RK_PLAIN, RK_CHEV, RK_SWITCH, RK_STAR };
 struct row { char label[96]; char value[48]; int kind, on; };
 typedef void (*rowfn)(int, struct row *);
-struct lanim { float pos, top, knob[8]; int init; };
+struct lanim { float pos, top, knob[8]; int init, lsel; double st; };
 static struct lanim lanim[16];                          /* per screen id: highlight row, first visible row, switch knobs */
 
 
@@ -1402,17 +1424,24 @@ static void draw_list(int id, const char *title, int n, int sel, int *top, rowfn
             la->pos = (float)sel; la->top = (float)*top; la->init = 1;
             for (int j = 0; j < 8; j++) la->knob[j] = -1.0f;        /* switches start in their current state */
         }
-        la->pos = follow(la->pos, (float)sel, 22.0f);
+        if (la->lsel != sel) { la->lsel = sel; la->st = anim_time(); }
+    la->pos = follow(la->pos, (float)sel, 22.0f);
         la->top = follow(la->top, (float)*top, 16.0f);
 
         CL0 = y0;                                       /* rows scroll under the edges of this band */
         CL1 = y0 + rows * pitch;
         int first = (int)floorf(la->top), last = (int)ceilf(la->top) + rows;
         if (last > n - 1) last = n - 1;
-        for (int i = first; i <= last; i++) {           /* striped rows */
+        int g0 = GX;
+        float age = (float)(anim_time() - ui_enter_t);
+        for (int i = first; i <= last; i++) {           /* striped rows, sliding in one after another on entry */
             int y = y0 + (int)((i - la->top) * pitch + 0.5f);
+            float pe = ease_out((age - (i - (int)la->top) * 0.035f) / 0.24f);
+            if (pe < 1.0f) ui_busy = 1;
+            GX = g0 + (int)((1.0f - pe) * LW * 0.05f);
             if (i & 1) fill_rect(x0, y, w, rh - 1, C_STRIPE);
         }
+        GX = g0;
         int hy = y0 + (int)((la->pos - la->top) * pitch + 0.5f);
         rgb hbg = bg_at(hy + rh / 2);
         CL0 = y0 - 4; CL1 = y0 + rows * pitch + 4;
@@ -1426,7 +1455,9 @@ static void draw_list(int id, const char *title, int n, int sel, int *top, rowfn
             float t = 1.0f - fabsf((float)i - la->pos);
             if (t < 0) t = 0;
             rgb base = (i & 1) ? C_STRIPE : bg_at(cy);
-            rgb fill = mixc(C_SEL, base, t), fg = mixc(C_SEL_FG, C_DIM, t), dim = mixc(C_SEL_DIM, C_MUTE, t);
+            float pe = ease_out((age - (i - (int)la->top) * 0.035f) / 0.24f);
+            GX = g0 + (int)((1.0f - pe) * LW * 0.05f);
+            rgb fill = mixc(C_SEL, base, t), fg = mixc(mixc(C_SEL_FG, C_DIM, t), fill, pe), dim = mixc(mixc(C_SEL_DIM, C_MUTE, t), fill, pe);
             struct row r;
             memset(&r, 0, sizeof r);
             rf(i, &r);
@@ -1453,9 +1484,22 @@ static void draw_list(int id, const char *title, int n, int sel, int *top, rowfn
                 vw = ftext_w(FT_SMALL, r.value);
                 ftext_r(FT_SMALL, xr, cy, r.value, dim, fill);
             }
-            fit_text(r.label, sizeof r.label, FT_BODY, xr - vw - (vw ? pad : 0) - (x0 + pad));
-            ftext_l(FT_BODY, x0 + pad, cy, r.label, fg, fill);
+            int avail = xr - vw - (vw ? pad : 0) - (x0 + pad), lw = ftext_w(FT_BODY, r.label);
+            if (i == sel && lw > avail && anim_time() - la->st > 0.9) {       /* long name: it scrolls like Xenon's marquee */
+                int over = lw - avail + 16;
+                float a = (float)(anim_time() - la->st - 0.9) * 55.0f, o = fmodf(a, (float)(over + 60));
+                if (o > over) o = (float)over;
+                CXL = GX + x0 + pad; CXR = GX + x0 + pad + avail;
+                ftext_l(FT_BODY, x0 + pad - (int)o, cy, r.label, fg, fill);
+                CXL = 0; CXR = 1 << 20;
+                ui_busy = 1;
+            } else {
+                if (i == sel && lw > avail) ui_busy = 1;                       /* waiting to start scrolling */
+                fit_text(r.label, sizeof r.label, FT_BODY, avail);
+                ftext_l(FT_BODY, x0 + pad, cy, r.label, fg, fill);
+            }
         }
+        GX = g0;
         CL0 = 0;
         CL1 = 1 << 20;
 
@@ -1530,13 +1574,28 @@ static void draw_diag(void)
 
 static void draw_splash(void)
 {
+    static double t0;
+    if (t0 == 0) t0 = anim_time();
+    float age = ui_snap ? 5.0f : (float)(anim_time() - t0);
+    ui_busy = 1;
     int ty = LH * 40 / 100;
-    ftext_c(FT_MARK, LW / 2, ty, "RG OS", C_TITLE, bg_at(ty));
+    float fi = ease_out(age / 0.7f);
+    rgb tbg = bg_at(ty);
+    ftext_c(FT_MARK, LW / 2, ty + (int)((1.0f - fi) * LH * 0.03f), "RG OS", mixc(C_TITLE, tbg, fi), tbg);
     int bw = LW * 22 / 100, bh = LH * 8 / 720 > 4 ? LH * 8 / 720 : 4, by = ty + fcap(FT_MARK) / 2 + LH * 56 / 720;
     rrect(LW / 2 - bw / 2, by, bw, bh, bh / 2, C_TRACK_BAR, bg_at(by));
     int fw = (int)(bw * (splash_prog < 0 ? 0 : splash_prog > 1 ? 1 : splash_prog));
-    if (fw > bh) rrect(LW / 2 - bw / 2, by, fw, bh, bh / 2, C_RING, C_TRACK_BAR);
-    ftext_c(FT_SMALL, LW / 2, by + bh + LH * 40 / 720, "Starting...", C_DIM, bg_at(by + bh + LH * 40 / 720));
+    if (fw > bh) {
+        rrect(LW / 2 - bw / 2, by, fw, bh, bh / 2, C_RING, C_TRACK_BAR);
+        int sw = bw / 5, sx = LW / 2 - bw / 2 + (int)(fmodf(age * 0.7f, 1.4f) / 1.4f * (fw + sw)) - sw;   /* a sheen runs along the bar */
+        CXL = LW / 2 - bw / 2 + bh / 2; CXR = LW / 2 - bw / 2 + fw - bh / 2;
+        fill_rect(sx, by, sw, bh, mixc(C_TITLE, C_RING, 0.55f));
+        CXL = 0; CXR = 1 << 20;
+    }
+    char msg[24];
+    snprintf(msg, sizeof msg, "Starting%.*s", ((int)(age * 2.5f)) % 4, "...");
+    int my = by + bh + LH * 40 / 720;
+    ftext_l(FT_SMALL, LW / 2 - ftext_w(FT_SMALL, "Starting...") / 2, my, msg, C_DIM, bg_at(my));
 }
 
 /* ---- Settings > General > Timezone ----
@@ -2682,7 +2741,8 @@ __attribute__((unused)) static void ui_enter(int from, int to)                  
 {
     tr_x = 1.0f;
     tr_dir = SC_DEPTH[to] >= SC_DEPTH[from] ? 1 : -1;
-    for (int i = 0; i < 16; i++) lanim[i].init = 0;     /* lists start with the highlight already on the selection */
+    ui_enter_t = anim_time();
+    for (int i = 0; i < 16; i++) { lanim[i].init = 0; lanim[i].lsel = -1; }     /* lists start with the highlight already on the selection */
     hp_init = 0;
 }
 
@@ -2806,6 +2866,8 @@ static void draw_screen(int screen, int sel)
     if (!hp_init || ui_snap) { for (int i = 0; i < NBTN; i++) hp[i] = i == sel; hp_init = 1; }
     for (int i = 0; i < NBTN; i++) hp[i] = follow(hp[i], i == sel ? 1.0f : 0.0f, 20.0f);
 
+    float tm = (float)anim_time(), age = (float)(anim_time() - ui_enter_t);
+    ui_busy = 1;                                                        /* the home screen is alive: keep drawing frames */
     for (int pass = 0; pass < 2; pass++)                                /* unfocused tiles first, the focused one on top */
         for (int i = 0; i < n; i++) {
             if ((i == sel) != pass) continue;
@@ -2813,32 +2875,50 @@ static void draw_screen(int screen, int sel)
             int row = i / cols, col = i % cols;
             int n_in_row = row < rows - 1 ? cols : n - cols * (rows - 1);   /* the last row is centred on its own */
             int x0 = (LW - (n_in_row * size + (n_in_row - 1) * gap)) / 2;
-            float h = hp[i];
+            float h = hp[i], pe = ease_out((age - i * 0.06f) / 0.30f);      /* tiles rise and fade in one after another */
             int lift = (int)((size / 28 + 2) * h + 0.5f);
-            int x = x0 + col * (size + gap), y = y0 + row * (size + gap) - lift;
+            int x = x0 + col * (size + gap), y = y0 + row * (size + gap) - lift + (int)((1.0f - pe) * size * 0.35f);
             rgb bgc = bg_at(y + size / 2);
-            rgb shadow = mixc(C_BG, RGB(0, 0, 0), 0.4f);
+            rgb shadow = mixc(mixc(C_BG, RGB(0, 0, 0), 0.4f), bgc, pe);
             rrect(x + 3, y + 3 + lift, size, size, rad, shadow, bgc);                      /* hard drop shadow */
-            rgb border = mixc(C_TITLE, C_LINE, h), fill = mixc(C_SEL, C_PANEL, h), fg = mixc(C_SEL_FG, C_BTN_FG, h);
+            if (h > 0.3f) {                                                                /* breathing glow around the focused tile */
+                float pu = 0.5f + 0.5f * sinf(tm * 3.6f);
+                int gl = 3 + (int)(pu * size / 22);
+                rrect(x - gl, y - gl, size + 2 * gl, size + 2 * gl, rad + gl, mixc(C_RING, bgc, 0.18f + 0.30f * pu), bgc);
+            }
+            rgb border = mixc(mixc(C_TITLE, C_LINE, h), bgc, pe), fill = mixc(mixc(C_SEL, C_PANEL, h), bgc, pe);
+            rgb fg = mixc(mixc(C_SEL_FG, C_BTN_FG, h), fill, pe);
             rrect(x, y, size, size, rad, border, bgc);
             rrect(x + bd, y + bd, size - 2 * bd, size - 2 * bd, rad > bd ? rad - bd : 1, fill, border);
             if (h > 0.05f) fill_rect(x + rad + 2, y + bd + 2, size - 2 * rad - 4, 1, mixc(C_RING, fill, h));   /* top gloss */
-            icon(BTN_ICON[bt], x + size / 2, y + size / 2, size * 52 / 100, fg, fill);
+            int bob = (int)(sinf(tm * 3.2f) * size * 0.028f * h + 0.5f);                   /* the focused icon bobs */
+            icon(BTN_ICON[bt], x + size / 2, y + size / 2 - bob, size * 52 / 100, fg, fill);
         }
 
     int bh = LH * 95 / 1000, bw = gridw > LW * 56 / 100 ? gridw : LW * 56 / 100;
     if (bw > LW - 2 * STATUS_X) bw = LW - 2 * STATUS_X;
     int bx = (LW - bw) / 2, by = bot + LH * 38 / 1000;
     int bt = hv[sel];
-    rgb nbg = bg_at(by + bh / 2);
-    rrect(bx + 3, by + 3, bw, bh, rad, mixc(C_BG, RGB(0, 0, 0), 0.4f), nbg);
-    rrect(bx, by, bw, bh, rad, C_RING, nbg);
-    rrect(bx + bd, by + bd, bw - 2 * bd, bh - 2 * bd, rad > bd ? rad - bd : 1, C_LINE, C_RING);
-    ftext_c(FT_LABEL, LW / 2, by + bh / 2, BTN_LABEL[bt], C_TITLE, C_LINE);
-    int cs = bh * 30 / 100;
-    chev(bx + bh * 45 / 100, by + bh / 2, cs, -1, C_RING, C_LINE);
-    chev(bx + bw - bh * 45 / 100, by + bh / 2, cs, 1, C_RING, C_LINE);
-    ftext_c(FT_SMALL, LW / 2, by + bh + LH * 42 / 1000, BTN_DESC[bt], C_DIM, bg_at(by + bh + LH * 42 / 1000));
+    static int nb_prev = -1, nb_dir = 1;
+    static float nb_f = 1.0f;
+    if (ui_snap || nb_prev < 0) { nb_prev = sel; nb_f = 1.0f; }
+    if (sel != nb_prev) { nb_dir = sel > nb_prev ? 1 : -1; nb_prev = sel; nb_f = 0.0f; }
+    nb_f = follow(nb_f, 1.0f, 13.0f);
+    float pb = ease_out((age - 0.35f) / 0.30f);
+    int byo = by + (int)((1.0f - pb) * LH * 0.05f);
+    rgb nbg = bg_at(byo + bh / 2);
+    rrect(bx + 3, byo + 3, bw, bh, rad, mixc(mixc(C_BG, RGB(0, 0, 0), 0.4f), nbg, pb), nbg);
+    rrect(bx, byo, bw, bh, rad, mixc(C_RING, nbg, pb), nbg);
+    rrect(bx + bd, byo + bd, bw - 2 * bd, bh - 2 * bd, rad > bd ? rad - bd : 1, mixc(C_LINE, nbg, pb), mixc(C_RING, nbg, pb));
+    int slide = (int)((1.0f - nb_f) * nb_dir * size * 0.5f);              /* the name slides in from the side it is coming from */
+    CXL = bx + bh; CXR = bx + bw - bh;
+    ftext_c(FT_LABEL, LW / 2 + slide, byo + bh / 2, BTN_LABEL[bt], mixc(mixc(C_TITLE, C_LINE, nb_f), C_LINE, pb), C_LINE);
+    CXL = 0; CXR = 1 << 20;
+    int cs = bh * 30 / 100, ab = (int)(sinf(tm * 4.0f) * 3.0f * (LH / 720.0f) + 0.5f);   /* arrows nudge outwards */
+    chev(bx + bh * 45 / 100 - ab, byo + bh / 2, cs, -1, mixc(C_RING, C_LINE, pb), C_LINE);
+    chev(bx + bw - bh * 45 / 100 + ab, byo + bh / 2, cs, 1, mixc(C_RING, C_LINE, pb), C_LINE);
+    int dy = by + bh + LH * 42 / 1000;
+    ftext_c(FT_SMALL, LW / 2 + slide / 2, dy, BTN_DESC[bt], mixc(mixc(C_DIM, bg_at(dy), nb_f), bg_at(dy), pb), bg_at(dy));
 
     draw_hints(STATUS_X, FOOT_CY, "<>=Move,A=Select");
     draw_diag();
