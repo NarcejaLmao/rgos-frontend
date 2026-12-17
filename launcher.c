@@ -208,6 +208,8 @@ static const struct { const char *name, *hex; } LEDS[] = {
 #define NLEDS ((int)(sizeof LEDS / sizeof LEDS[0]))
 static int led_color;                                    /* index into LEDS[], 0 = White (the default, not stored) */
 static int led_split, led_color_r;                       /* split: led_color drives the left ring, led_color_r the right */
+static int led_follow;                                   /* the rings follow the colours on screen */
+static int led_shown[2] = {-1, -1};                      /* follow mode: RRGGBB now on the left / right ring, -1 = none */
 static int led_dirty;                                    /* a colour was loaded or changed: the main loop writes it to the LEDs */
 __attribute__((unused)) static const char *led_dir = "/sys/class/led_anim";      /* TrimUI LED animation driver; test hook */
 static int bright;                                       /* Settings > General: screen brightness in percent (10..100), 0 = never set: leave the panel alone */
@@ -1782,7 +1784,7 @@ out:
     return rc;
 }
 
-/* rgos.cfg holds every saved setting: tz=, zone= (only once a zone was picked), flipx=, flipy=, clock12=, brightness=, theme=, ledcolor=, ledsplit=, ledcolorr=, homecols=, homehide=, homeorder= (the last five only when not the default) */
+/* rgos.cfg holds every saved setting: tz=, zone= (only once a zone was picked), flipx=, flipy=, clock12=, brightness=, theme=, ledcolor=, ledsplit=, ledcolorr=, ledfollow=, homecols=, homehide=, homeorder= (the last five only when not the default) */
 static int cfg_write(const char *z)                    /* z = zone to store, NULL = none; 0 = stored on SHARE, -1 = not */
 {
     char b[2048];
@@ -1795,6 +1797,7 @@ static int cfg_write(const char *z)                    /* z = zone to store, NUL
     if (bright) CFG_APPEND("brightness=%d\n", bright);
     if (theme) CFG_APPEND("theme=%d\n", theme);
     if (led_color) CFG_APPEND("ledcolor=%d\n", led_color);
+    if (led_follow) CFG_APPEND("ledfollow=1\n");
     if (led_split) CFG_APPEND("ledsplit=1\nledcolorr=%d\n", led_color_r);
     if (home_cols != HOME_COLS_DEF) CFG_APPEND("homecols=%d\n", home_cols);
     if (home_hidden) CFG_APPEND("homehide=%u\n", home_hidden);
@@ -1845,6 +1848,11 @@ __attribute__((unused)) static void tz_load(void)           /* SHARE is mounted:
         } else if (!strncmp(line, "ledsplit=", 9)) {
 #if !defined(RGOS_EVDEV_PAD)
             led_split = line[9] == '1';
+            led_dirty = 1;
+#endif
+        } else if (!strncmp(line, "ledfollow=", 10)) {
+#if !defined(RGOS_EVDEV_PAD)
+            led_follow = line[10] == '1';
             led_dirty = 1;
 #endif
         } else if (!strncmp(line, "ledcolorr=", 10)) {
@@ -2056,19 +2064,25 @@ static void gen_row(int i, struct row *r)
 #if defined(RGOS_EVDEV_PAD)
 #define NCUST 3
 #else
-#define NCUST (led_split ? 5 : 4)                /* the right stick has its own row when split */
+#define NCUST (led_split ? 6 : 5)                /* the right stick has its own row when split */
 #endif
 static void cust_row(int i, struct row *r)
 {
     if (i == 1) { snprintf(r->label, sizeof r->label, "Home layout"); r->kind = RK_CHEV; return; }
 #if !defined(RGOS_EVDEV_PAD)
+    if (i == NCUST - 1) {
+        snprintf(r->label, sizeof r->label, "Match screen colors");
+        r->kind = RK_SWITCH;
+        r->on = led_follow;
+        return;
+    }
     if (led_split && i == 3) {
         snprintf(r->label, sizeof r->label, "Right stick LED");
-        snprintf(r->value, sizeof r->value, "%s", LEDS[led_color_r].name);
+        snprintf(r->value, sizeof r->value, "%s", led_follow ? "Auto" : LEDS[led_color_r].name);
         r->kind = RK_PLAIN;
         return;
     }
-    if (i == NCUST - 1) {
+    if (i == NCUST - 2) {
         snprintf(r->label, sizeof r->label, "Separate stick colors");
         r->kind = RK_SWITCH;
         r->on = led_split;
@@ -2080,7 +2094,7 @@ static void cust_row(int i, struct row *r)
 #if defined(RGOS_EVDEV_PAD)
         snprintf(r->value, sizeof r->value, "Not available");     /* the LED rings are a Smart Pro (UART pad) feature */
 #else
-        snprintf(r->value, sizeof r->value, "%s", LEDS[led_color].name);
+        snprintf(r->value, sizeof r->value, "%s", led_follow ? "Auto" : LEDS[led_color].name);
 #endif
         r->kind = RK_PLAIN;
         return;
@@ -4679,6 +4693,7 @@ __attribute__((unused)) static int led_set(const char *side, int color)
 __attribute__((unused)) static int led_apply(void)
 {
     led_dirty = 0;
+    led_shown[0] = led_shown[1] = -1;                 /* follow mode writes its colours again */
 #if defined(RGOS_EVDEV_PAD)
     return -1;
 #else
@@ -4725,7 +4740,88 @@ static void led_split_toggle(void)
     if (led_split) led_color_r = led_color;           /* start from what both rings show now */
     led_changed();
 }
+
+static void led_follow_toggle(void)
+{
+    tz_sync();
+    led_follow = !led_follow;
+    led_changed();                                    /* turning it off restores the chosen colours */
+}
 #endif
+
+/* Follow mode: the colour that covers most of logical columns x0..x1 of f, as RRGGBB at full brightness.
+ * Pixels vote by hue on a coarse grid. Dark and grey pixels do not vote; with almost no colour on screen
+ * the result is a neutral white as bright as the picture (black screen = LEDs off). */
+__attribute__((unused)) static int screen_color(const struct fbi *f, int x0, int x1)
+{
+    enum { COLS = 32, ROWS = 24, HUES = 12 };
+    long n[HUES] = {0}, sr[HUES] = {0}, sg[HUES] = {0}, sb[HUES] = {0}, light = 0;
+    int bp = f->bpp / 8;
+    for (int j = 0; j < ROWS; j++)
+        for (int i = 0; i < COLS; i++) {
+            int x = x0 + (x1 - x0) * (2 * i + 1) / (2 * COLS), y = LH * (2 * j + 1) / (2 * ROWS), px, py;
+            switch (ROT) {                            /* same mapping as lput() */
+            case 90:  px = f->w - 1 - y; py = x; break;
+            case 180: px = f->w - 1 - x; py = f->h - 1 - y; break;
+            case 270: px = y; py = f->h - 1 - x; break;
+            default:  px = x; py = y;
+            }
+            uint32_t v = 0;
+            const unsigned char *q = f->p + (size_t)py * f->stride + (size_t)px * bp;
+            if (bp == 4) memcpy(&v, q, 4);
+            else { uint16_t t; memcpy(&t, q, 2); v = t; }
+            int r = (int)((v >> f->ro) & ((1u << f->rl) - 1)) * 255 / ((1 << f->rl) - 1);
+            int g = (int)((v >> f->go) & ((1u << f->gl) - 1)) * 255 / ((1 << f->gl) - 1);
+            int b = (int)((v >> f->bo) & ((1u << f->bl) - 1)) * 255 / ((1 << f->bl) - 1);
+            int hi = r > g ? (r > b ? r : b) : (g > b ? g : b);
+            int lo = r < g ? (r < b ? r : b) : (g < b ? g : b);
+            int d = hi - lo;
+            light += hi;
+            if (hi < 48 || d * 3 < hi) continue;      /* too dark or too grey to count */
+            int h = hi == r ? 60 * (g - b) / d : hi == g ? 120 + 60 * (b - r) / d : 240 + 60 * (r - g) / d;
+            int k = ((h + 360 + 15) % 360) / 30;
+            n[k]++; sr[k] += r; sg[k] += g; sb[k] += b;
+        }
+    int best = 0;
+    for (int k = 1; k < HUES; k++) if (n[k] > n[best]) best = k;
+    if (n[best] < COLS * ROWS / 20) {                 /* under 5 % of the picture: no real colour */
+        int w = (int)(light / (COLS * ROWS));
+        return w < 16 ? 0 : w << 16 | w << 8 | w;
+    }
+    long r = sr[best] / n[best], g = sg[best] / n[best], b = sb[best] / n[best];
+    long hi = r > g ? (r > b ? r : b) : (g > b ? g : b);
+    return (int)(r * 255 / hi) << 16 | (int)(g * 255 / hi) << 8 | (int)(b * 255 / hi);
+}
+
+/* half way from the colour on the ring to the new one, so the rings fade and do not flicker */
+static int led_blend(int from, int to)
+{
+    if (from < 0) return to;
+    int out = 0;
+    for (int sh = 0; sh <= 16; sh += 8) {
+        int a = from >> sh & 255, b = to >> sh & 255, d = b - a;
+        out |= (d > -8 && d < 8 ? b : a + d / 2) << sh;
+    }
+    return out;
+}
+
+/* one step of follow mode; f = what is on screen. Only changed colours are written. */
+__attribute__((unused)) static void led_follow_step(const struct fbi *f)
+{
+    for (int i = 0; i < (led_split ? 2 : 1); i++) {
+        int x0 = led_split && i ? LW / 2 : 0, x1 = led_split && !i ? LW / 2 : LW;
+        int c = led_blend(led_shown[i], screen_color(f, x0, x1));
+        if (c == led_shown[i]) continue;
+        const char *side = led_split ? (i ? "r" : "l") : "lr";
+        char name[32], hex[16];
+        snprintf(hex, sizeof hex, "%06X\n", c);
+        snprintf(name, sizeof name, "effect_rgb_hex_%s", side);
+        int rc = led_write(name, hex);
+        snprintf(name, sizeof name, "effect_%s", side);
+        rc |= led_write(name, "4\n");                 /* the driver picks the new colour up with the effect */
+        if (!rc) led_shown[i] = c;
+    }
+}
 
 static void home_changed(void)                        /* Settings > Customizability > Home layout: apply and store */
 {
@@ -5635,6 +5731,7 @@ int main(void)
     int screen = SC_HOME, sel = 0, dirty = 1, raw_dirty = 0;
     int animating = 0, ui_prev = SC_HOME;                 /* animating: something on screen is still moving */
     unsigned long seen = 0, logged = 0;
+    long follow_t = 0;                                    /* last LED follow step */
     int wifi_boot_done = 0;                               /* saved Wi-Fi state restored once the share is mounted */
 
     for (;;) {
@@ -5673,7 +5770,10 @@ int main(void)
             if (ev_fd[i] > 0) { evi[i] = n; pf[n++] = (struct pollfd){ev_fd[i], POLLIN, 0}; }
         }
         if (game_pid > 0) animating = 0;
-        poll(pf, n, animating || khold_key ? 16 : raw_dirty ? 250 : 1000);     /* ~60 frames/s only while an animation runs */
+        int wait = animating || khold_key ? 16 : raw_dirty ? 250 : 1000;       /* ~60 frames/s only while an animation runs */
+        if (led_follow && wait > 200) wait = 200;
+        poll(pf, n, wait);
+        if (led_follow && t - follow_t >= 200) { follow_t = t; led_follow_step(game_pid > 0 ? &front : &back); }
 
         if (game_pid <= 0) {                              /* display driver swapped fb0 under us: map the new one */
             struct fb_var_screeninfo cur;
@@ -5971,10 +6071,11 @@ int main(void)
                 else if (cust_sel == 0 && k == K_LEFT) theme_change(-1);
                 else if (cust_sel == 1 && k == K_A) { status_msg[0] = 0; screen = SC_HOMELAYOUT; }
 #if !defined(RGOS_EVDEV_PAD)
-                else if (cust_sel == NCUST - 1 && k == K_A) { led_split_toggle(); cust_sel = NCUST - 1; }   /* stay on the switch */
+                else if (cust_sel == NCUST - 1 && k == K_A) led_follow_toggle();
+                else if (cust_sel == NCUST - 2 && k == K_A) { led_split_toggle(); cust_sel = NCUST - 2; }   /* stay on the switch */
 #endif
-                else if ((cust_sel == 2 || (led_split && cust_sel == 3)) && (k == K_A || k == K_RIGHT)) led_change(cust_sel == 3, 1);
-                else if ((cust_sel == 2 || (led_split && cust_sel == 3)) && k == K_LEFT) led_change(cust_sel == 3, -1);
+                else if (!led_follow && (cust_sel == 2 || (led_split && cust_sel == 3)) && (k == K_A || k == K_RIGHT)) led_change(cust_sel == 3, 1);
+                else if (!led_follow && (cust_sel == 2 || (led_split && cust_sel == 3)) && k == K_LEFT) led_change(cust_sel == 3, -1);
                 else if (k == K_B) { status_msg[0] = 0; screen = SC_SETTINGS; }
             } else if (screen == SC_HOMELAYOUT) {
                 if (k == K_UP) hl_sel = (hl_sel + NHL - 1) % NHL;
