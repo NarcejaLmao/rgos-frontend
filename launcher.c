@@ -135,6 +135,36 @@ static int kpop(void)
     return k;
 }
 
+/* Hold-to-scroll: the input sources only report press edges, so a held direction is tracked here and
+ * re-pushed on a timer (the menus then scroll like a held key on a keyboard). Only the most recently
+ * pressed direction repeats; releasing it stops the repeat. Repeats are only queued when the queue is
+ * empty, so a slow redraw can never build up a backlog of moves. */
+#define KREP_DELAY_MS 400                      /* hold this long before it starts scrolling */
+#define KREP_RATE_MS  80                       /* then one move per interval */
+static long now_ms(void);
+static int khold_key;                          /* direction currently held (K_LEFT..K_DOWN), or 0 */
+static long khold_next;                        /* when the next repeat is due */
+
+static int kis_dir(int k) { return k == K_LEFT || k == K_RIGHT || k == K_UP || k == K_DOWN; }
+
+static void khold(int k, int down)
+{
+    if (!kis_dir(k)) return;
+    if (down) { khold_key = k; khold_next = now_ms() + KREP_DELAY_MS; }
+    else if (khold_key == k) khold_key = 0;
+}
+
+static void khold_clear(void) { khold_key = 0; }
+
+static void krepeat_tick(void)
+{
+    if (!khold_key) return;
+    long t = now_ms();
+    if (t < khold_next) return;
+    if (kq_r == kq_w) kpush(khold_key);
+    khold_next = t + KREP_RATE_MS;
+}
+
 static int con_state;                        /* 0 idle, 1 got ESC, 2 got ESC [ */
 
 static void console_feed(unsigned char c)
@@ -318,8 +348,13 @@ static int axis_norm(struct axis *a, int v)
 static void stick_nav(int nav[2], int x, int y)
 {
     int d[2] = {x < -16384 ? -1 : x > 16384 ? 1 : 0, y < -16384 ? -1 : y > 16384 ? 1 : 0};
-    if (d[0] && d[0] != nav[0]) kpush(d[0] < 0 ? K_LEFT : K_RIGHT);
-    if (d[1] && d[1] != nav[1]) kpush(d[1] < 0 ? K_UP : K_DOWN);
+    for (int a = 0; a < 2; a++) {
+        if (d[a] == nav[a]) continue;
+        int was = a == 0 ? (nav[a] < 0 ? K_LEFT : K_RIGHT) : (nav[a] < 0 ? K_UP : K_DOWN);
+        int now = a == 0 ? (d[a] < 0 ? K_LEFT : K_RIGHT) : (d[a] < 0 ? K_UP : K_DOWN);
+        if (nav[a]) khold(was, 0);
+        if (d[a]) { kpush(now); khold(now, 1); }
+    }
     nav[0] = d[0]; nav[1] = d[1];
 }
 
@@ -375,7 +410,7 @@ static void pad_feed(struct port *p, unsigned char c)
     p->nwin = 0;                                     /* frame consumed */
     p->frames++;
 
-    unsigned char now = p->win[PAD_BTN], edge = now & (unsigned char)~p->prev;
+    unsigned char now = p->win[PAD_BTN], edge = now & (unsigned char)~p->prev, rel = p->prev & (unsigned char)~now;
     p->prev = now;
     if (mapper_active) {
         if (mapper_uart_wait_neutral) {
@@ -391,10 +426,13 @@ static void pad_feed(struct port *p, unsigned char c)
     } else {
         for (int i = 0; i < 14; i++) if (uart_role_map[i] == p->role && (edge & (1u << uart_bit_map[i]))) {
             if (i == 1 || i == 9) kpush(K_A); else if (i == 0) kpush(K_B); else if (i == 2) kpush(K_FAV);
-            else if (i == 10) kpush(K_UP); else if (i == 11) kpush(K_DOWN);
-            else if (i == 12) kpush(K_LEFT); else if (i == 13) kpush(K_RIGHT);
+            else if (i == 10) { kpush(K_UP); khold(K_UP, 1); } else if (i == 11) { kpush(K_DOWN); khold(K_DOWN, 1); }
+            else if (i == 12) { kpush(K_LEFT); khold(K_LEFT, 1); } else if (i == 13) { kpush(K_RIGHT); khold(K_RIGHT, 1); }
         }
+        for (int i = 10; i < 14; i++) if (uart_role_map[i] == p->role && (rel & (1u << uart_bit_map[i])))
+            khold(i == 10 ? K_UP : i == 11 ? K_DOWN : i == 12 ? K_LEFT : K_RIGHT, 0);
     }
+    if (mapper_active) khold_clear();
     if (stick_fmt != SF_OFF) {
         int x = axis_norm(&p->ax[0], axis_raw(p->win, stick_fmt, 0));
         int y = axis_norm(&p->ax[1], axis_raw(p->win, stick_fmt, 1));
@@ -4238,22 +4276,38 @@ static void ev_key(int code)
         if (i == 1 || i == 9) kpush(K_A);
         else if (i == 0) kpush(K_B);
         else if (i == 2) kpush(K_FAV);
-        else if (i == 10) kpush(K_UP);
-        else if (i == 11) kpush(K_DOWN);
-        else if (i == 12) kpush(K_LEFT);
-        else if (i == 13) kpush(K_RIGHT);
+        else if (i == 10) { kpush(K_UP); khold(K_UP, 1); }
+        else if (i == 11) { kpush(K_DOWN); khold(K_DOWN, 1); }
+        else if (i == 12) { kpush(K_LEFT); khold(K_LEFT, 1); }
+        else if (i == 13) { kpush(K_RIGHT); khold(K_RIGHT, 1); }
         return;
     }
 #endif
     switch (code) {
-    case KEY_UP: case BTN_DPAD_UP: kpush(K_UP); break;
-    case KEY_DOWN: case BTN_DPAD_DOWN: kpush(K_DOWN); break;
-    case KEY_LEFT: case BTN_DPAD_LEFT: kpush(K_LEFT); break;
-    case KEY_RIGHT: case BTN_DPAD_RIGHT: kpush(K_RIGHT); break;
+    case KEY_UP: case BTN_DPAD_UP: kpush(K_UP); khold(K_UP, 1); break;
+    case KEY_DOWN: case BTN_DPAD_DOWN: kpush(K_DOWN); khold(K_DOWN, 1); break;
+    case KEY_LEFT: case BTN_DPAD_LEFT: kpush(K_LEFT); khold(K_LEFT, 1); break;
+    case KEY_RIGHT: case BTN_DPAD_RIGHT: kpush(K_RIGHT); khold(K_RIGHT, 1); break;
     case KEY_ENTER: case KEY_SPACE: case BTN_EAST: case BTN_START: kpush(K_A); break;
     case KEY_ESC: case KEY_BACKSPACE: case BTN_SOUTH: kpush(K_B); break;
     case KEY_F: case BTN_WEST: kpush(K_FAV); break;
     }
+}
+
+/* the direction an evdev key code maps to (same precedence as ev_key), for key-release handling */
+static int ev_dirkey(int code)
+{
+#if defined(RGOS_EVDEV_PAD)
+    for (int i = 10; i < 14; i++) if (evmap[i] == code) return i == 10 ? K_UP : i == 11 ? K_DOWN : i == 12 ? K_LEFT : K_RIGHT;
+    for (int i = 0; i < 10; i++) if (evmap[i] == code) return K_NONE;
+#endif
+    switch (code) {
+    case KEY_UP: case BTN_DPAD_UP: return K_UP;
+    case KEY_DOWN: case BTN_DPAD_DOWN: return K_DOWN;
+    case KEY_LEFT: case BTN_DPAD_LEFT: return K_LEFT;
+    case KEY_RIGHT: case BTN_DPAD_RIGHT: return K_RIGHT;
+    }
+    return K_NONE;
 }
 
 static void ev_abs_dir(int i, int axis, int code, int value)      /* per-device calibrated stick thresholds; press edges only */
@@ -4269,9 +4323,11 @@ static void ev_abs_dir(int i, int axis, int code, int value)      /* per-device 
     if (dz < base) dz = base;
     int d = value < center - dz - neg / 4 ? -1 :
             value > center + dz + pos / 4 ? 1 : 0;
-    if (d && d != ev_dir[i][axis]) {
-        if (axis == 0) kpush(d < 0 ? K_LEFT : K_RIGHT);
-        else kpush(d < 0 ? K_UP : K_DOWN);
+    if (d != ev_dir[i][axis]) {
+        int was = axis == 0 ? (ev_dir[i][axis] < 0 ? K_LEFT : K_RIGHT) : (ev_dir[i][axis] < 0 ? K_UP : K_DOWN);
+        int nw = axis == 0 ? (d < 0 ? K_LEFT : K_RIGHT) : (d < 0 ? K_UP : K_DOWN);
+        if (ev_dir[i][axis]) khold(was, 0);
+        if (d) { kpush(nw); khold(nw, 1); }
     }
     ev_dir[i][axis] = d;
 }
@@ -4288,6 +4344,7 @@ static void ev_pump(int i)
             close(ev_fd[i]); ev_fd[i] = 0; ev_is_pad[i] = 0;
             ev_hat_dir[i][0] = ev_hat_dir[i][1] = 0;
             ev_dir[i][0] = ev_dir[i][1] = 0;
+            khold_clear();
             return;
         }       /* device unplugged */
         for (ssize_t k = 0; k < n / (ssize_t)sizeof e[0]; k++) {
@@ -4376,15 +4433,20 @@ static void ev_pump(int i)
 #endif
             if (mapper_active) continue;
             if (ev_is_pad[i]) uin_ev_passthrough(i, &e[k]);
-            if (e[k].type == EV_KEY && e[k].value == 1) { ev_total++; ev_lastcode = e[k].code; ev_key(e[k].code); }
+            if (e[k].type == EV_KEY && e[k].value == 0) khold(ev_dirkey(e[k].code), 0);
+            else if (e[k].type == EV_KEY && e[k].value == 1) { ev_total++; ev_lastcode = e[k].code; ev_key(e[k].code); }
             else if (e[k].type == EV_ABS) {
                 if (e[k].code == ABS_HAT0X || e[k].code == ABS_HAT0Y) {
                     int axis = e[k].code == ABS_HAT0X ? 0 : 1;
                     int dir = e[k].value < 0 ? -1 : e[k].value > 0 ? 1 : 0;
-                    if (dir && dir != ev_hat_dir[i][axis]) {
-                        ev_total++;
-                        if (axis == 0) kpush(dir < 0 ? K_LEFT : K_RIGHT);
-                        else kpush(dir < 0 ? K_UP : K_DOWN);
+                    if (dir != ev_hat_dir[i][axis]) {
+                        int was = axis == 0 ? (ev_hat_dir[i][axis] < 0 ? K_LEFT : K_RIGHT) : (ev_hat_dir[i][axis] < 0 ? K_UP : K_DOWN);
+                        int nw = axis == 0 ? (dir < 0 ? K_LEFT : K_RIGHT) : (dir < 0 ? K_UP : K_DOWN);
+                        if (ev_hat_dir[i][axis]) khold(was, 0);
+                        if (dir) {
+                            ev_total++;
+                            kpush(nw); khold(nw, 1);
+                        }
                     }
                     ev_hat_dir[i][axis] = dir;
                 }
@@ -5459,7 +5521,7 @@ int main(void)
             if (ev_fd[i] > 0) { evi[i] = n; pf[n++] = (struct pollfd){ev_fd[i], POLLIN, 0}; }
         }
         if (game_pid > 0) animating = 0;
-        poll(pf, n, animating ? 16 : raw_dirty ? 250 : 1000);     /* ~60 frames/s only while an animation runs */
+        poll(pf, n, animating || khold_key ? 16 : raw_dirty ? 250 : 1000);     /* ~60 frames/s only while an animation runs */
 
         if (game_pid <= 0) {                              /* display driver swapped fb0 under us: map the new one */
             struct fb_var_screeninfo cur;
@@ -5475,6 +5537,8 @@ int main(void)
         for (int i = 0; i < MAX_EV; i++)
             if (evi[i] >= 0 && ev_fd[i] > 0) ev_pump(i);
         if (mapper_active) { mapper_watchdog(); dirty = 1; }
+        if (game_pid > 0) khold_clear();                  /* RetroArch owns the pad; never carry a held direction back */
+        else krepeat_tick();
 
         if (suspend_requested) {
             suspend_requested = 0;
