@@ -1889,7 +1889,7 @@ __attribute__((unused)) static void tz_choose(int i)        /* picker: use and s
 /* ---- favorites / history: storage and labels ---- */
 __attribute__((unused)) static int list_save(const char *file, const struct recent *a, int n)   /* 0 = stored, -1 = not */
 {
-    char data[8192];
+    char data[MAX_FAV * 128];                              /* a full list: system folder + rom name per line */
     size_t used = 0;
     if (!share_mounted || !share_path_is_mounted(cfg_dir)) return -1;
     for (int i = 0; i < n; i++) {
