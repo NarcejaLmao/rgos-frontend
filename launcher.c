@@ -4528,6 +4528,15 @@ static int share_try_mount(void)
         fclose(f);
     }
     if (d) closedir(d);
+    if (!dev[0]) {
+        /* SHARE was created by this boot's first-boot job and added to the running kernel (BLKPG): sysfs has no
+         * PARTNAME for it until the next boot, so /init leaves the device name in RGOS_SHARE_DEV. */
+        char name[64] = "", node[96];
+        FILE *f = fopen(RGOS_SHARE_DEV, "r");
+        if (f) { if (fscanf(f, "%63[A-Za-z0-9]", name) != 1) name[0] = 0; fclose(f); }
+        if (name[0] && (size_t)snprintf(node, sizeof node, "/dev/%s", name) < sizeof node && !access(node, F_OK))
+            snprintf(dev, sizeof dev, "%s", node);
+    }
     if (!dev[0]) return 0;
     mkdir(SHARE_MNT, 0755);
     if (mount(dev, SHARE_MNT, "exfat", MS_NOATIME, NULL) == 0) { share_mounted = 1; share_make_dirs(); }
