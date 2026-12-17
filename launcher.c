@@ -1324,9 +1324,14 @@ static void battery_poll(void)
         char v[32];
         if (e->d_name[0] == '.') continue;
         if (read_sysfs(e->d_name, "type", v, sizeof v) < 0 || strcasecmp(v, "Battery")) continue;
+        /* skip peripheral batteries (gamepads, mice) and empty battery slots */
+        if (read_sysfs(e->d_name, "scope", v, sizeof v) == 0 && !strcasecmp(v, "Device")) continue;
+        if (read_sysfs(e->d_name, "present", v, sizeof v) == 0 && !strcmp(v, "0")) continue;
         if (read_sysfs(e->d_name, "capacity", v, sizeof v) < 0) continue;
-        int pct = atoi(v);
-        bat_pct = pct < 0 ? 0 : pct > 100 ? 100 : pct;
+        char *end;
+        long pct = strtol(v, &end, 10);
+        if (end == v || *end) continue;                  /* not a number: don't show it as 0 % */
+        bat_pct = pct < 0 ? 0 : pct > 100 ? 100 : (int)pct;
         bat_chg = read_sysfs(e->d_name, "status", v, sizeof v) == 0 &&
                   (!strcasecmp(v, "Charging") || !strcasecmp(v, "Full"));
         break;
@@ -3029,7 +3034,8 @@ static void draw_clock(void)
 }
 
 /* ---- battery ----
- * Read from /sys/class/power_supply: the first supply of type Battery that reports a capacity.
+ * Read from /sys/class/power_supply: the first system (not peripheral) supply of type Battery that
+ * is present and reports a numeric capacity.
  * Nothing is drawn when there is none (e.g. a board without a fuel gauge). The icon turns red
  * at 15 % or less unless the battery is charging, and shows a bolt while charging. */
 static int draw_battery(void)                           /* returns the left edge of the indicator (right edge if none) */
@@ -5624,7 +5630,9 @@ int main(void)
 
         if (suspend_requested) {
             suspend_requested = 0;
-            if (system_suspend() < 0)
+            int slept = system_suspend();
+            bat_t = -100000;                             /* CLOCK_MONOTONIC stops in suspend: re-read the battery now */
+            if (slept < 0)
                 snprintf(status_msg, sizeof status_msg, "Sleep unavailable on this kernel");
             else
                 snprintf(status_msg, sizeof status_msg, "Resumed");
